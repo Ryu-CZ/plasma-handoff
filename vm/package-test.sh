@@ -41,6 +41,16 @@ tester_home= tester_runtime= published=
 greeter= greeter_home= greeter_runtime=
 greeter_start=$app/holder/greeter-start
 greeter_outputs=/var/lib/plasmalogin/.config/kwinoutputconfig.json
+theme_dir=/usr/local/lib/mytheme
+theme_roles=(wallpaper greeter)
+theme_dropins=(
+    /etc/systemd/user/plasma-wallpaper.service.d/70-mytheme.conf
+    /etc/systemd/user/plasma-login.service.d/70-mytheme.conf
+)
+theme_created_files=() theme_created_dirs=()
+theme_ready=no
+greeter_patch=plasma-handoff-vm-fixture.patch
+greeter_patch_added=no
 greeter_files=(
     /usr/lib/systemd/system/plasma-handoff-logout-holder.service
     /usr/lib/systemd/system/plasmalogin.service.d/50-plasma-handoff.conf
@@ -292,8 +302,10 @@ test_greeter_build() {
 }
 
 greeter_decision() {
-    local log=$1 expected=$2 uid
-    shift 2
+    local role=$1 log=$2 expected=$3 uid
+    local -a args=()
+    shift 3
+    if [[ $role == kwin ]]; then args=(--version); fi
     if [[ -z $greeter_runtime ]]; then
         uid=$(id -u plasmalogin) && greeter_home=$(getent passwd plasmalogin | cut -d: -f6) &&
             install -d -m0700 -o plasmalogin -g "$(id -gn plasmalogin)" "/run/user/$uid" ||
@@ -302,8 +314,8 @@ greeter_decision() {
     fi
     timeout -k 3s 20s runuser -u plasmalogin -- env -i PATH=/usr/bin:/bin HOME="$greeter_home" \
         XDG_RUNTIME_DIR="$greeter_runtime" USER=plasmalogin LOGNAME=plasmalogin \
-        "$@" "$greeter_start" kwin --version >"$log" 2>&1 || :
-    grep -Fq "greeter-start[kwin]: $expected" "$log" || fail "missing greeter decision (${log##*/})"
+        "$@" "$greeter_start" "$role" "${args[@]}" >"$log" 2>&1 || :
+    grep -Fq "greeter-start[$role]: $expected" "$log" || fail "missing $role decision (${log##*/})"
 }
 
 test_greeter_refused_v7() {
@@ -341,9 +353,108 @@ test_greeter_stale() {
     fi
     fixture_env=(PH_TEST=1 PH_STOCK_PREFIX=/ PH_SYSTEM_LIB="$fixture" PH_SYSTEM_CONFIG="$conf"
         PH_ROOT_UID=0 PH_PACMAN_LOCAL=/var/lib/pacman/local PH_PACMAN_LOCK=/var/lib/pacman/db.lck)
-    greeter_decision "$logs/greeter-stale.log" 'stock: package changed: kwin-0-0 is not installed' "${fixture_env[@]}" || rc=$?
+    greeter_decision kwin "$logs/greeter-stale.log" 'stock: package changed: kwin-0-0 is not installed' "${fixture_env[@]}" || rc=$?
     rm -rf -- "${fixture:?}" || fail 'could not remove the stale greeter fixture' || return 1
     return "$rc"
+}
+
+test_greeter_theme_fallback() {
+    local i role dropin dir program notice log
+    local enable_log=$logs/greeter-theme-enable.log
+    [[ -n $greeter && -f $conf/greeter-enabled ]] || fail 'requires an enabled greeter build' || return 1
+    mkdir -m 0755 -- "$theme_dir" || fail "could not create $theme_dir" || return 1
+    theme_created_dirs+=("$theme_dir")
+    for i in "${!theme_roles[@]}"; do
+        role=${theme_roles[i]}
+        program=$theme_dir/plasma-login-$role
+        dropin=${theme_dropins[i]}
+        dir=${dropin%/*}
+        if [[ ! -d $dir ]]; then
+            mkdir -m 0755 -- "$dir" || fail "could not create $dir" || return 1
+            theme_created_dirs+=("$dir")
+        fi
+        [[ ! -e $dropin && ! -L $dropin ]] || fail "theme drop-in already exists: $dropin" || return 1
+        theme_created_files+=("$program" "$dropin")
+        printf '#!/bin/sh\necho "mytheme %s"\nexit 0\n' "${program##*/}" >"$program" &&
+            chmod 0755 -- "$program" &&
+            printf '[Service]\nExecStart=\nExecStart=%s\n' "$program" >"$dropin" &&
+            chmod 0644 -- "$dropin" || fail "could not install the $role theme fixture" || return 1
+    done
+    theme_ready=yes
+    for i in "${!theme_roles[@]}"; do
+        role=${theme_roles[i]}
+        program=$theme_dir/plasma-login-$role
+        dropin=${theme_dropins[i]}
+        log=$logs/greeter-theme-$role.log
+        notice="$dropin overrides the program and the build has no local plasma-login-manager patches; running $program"
+        greeter_decision "$role" "$log" "$notice" &&
+            grep -Fxq "mytheme ${program##*/}" "$log" ||
+            fail "missing $role theme notice or script output (${log##*/})" || return 1
+    done
+    "$tool" greeter enable >"$enable_log" 2>&1 || fail 'greeter enable failed with theme installed (greeter-theme-enable.log)' || return 1
+    for dropin in "${theme_dropins[@]}"; do
+        grep -Fq "$dropin overrides the program" "$enable_log" ||
+            fail "greeter enable did not name $dropin (greeter-theme-enable.log)" || return 1
+    done
+}
+
+test_greeter_local_patch() {
+    local build binary role fixture=$out/$greeter_patch
+    [[ -n $greeter && -f $conf/greeter-enabled ]] || fail 'requires an enabled greeter build' || return 1
+    [[ $theme_ready == yes ]] || fail 'requires both theme fixtures' || return 1
+    cat >"$fixture" <<'EOF' || return 1
+diff --git a/src/frontend/greeter/plasma-handoff-vm-fixture.txt b/src/frontend/greeter/plasma-handoff-vm-fixture.txt
+new file mode 100644
+--- /dev/null
++++ b/src/frontend/greeter/plasma-handoff-vm-fixture.txt
+@@ -0,0 +1 @@
++Plasma handoff VM fixture
+EOF
+    "$tool" greeter add-patch plasma-login-manager "$fixture" >"$logs/greeter-add-patch.log" 2>&1 ||
+        fail 'greeter add-patch failed (greeter-add-patch.log)' || return 1
+    greeter_patch_added=yes
+    "$tool" status >"$logs/greeter-patch-status.log" 2>&1 &&
+        grep -Fxq "local greeter patch: plasma-login-manager/$greeter_patch" "$logs/greeter-patch-status.log" ||
+        fail 'status did not list the local patch (greeter-patch-status.log)' || return 1
+
+    if ! timeout -k 10s 60m "$tool" build >"$logs/greeter-patch-build.log" 2>&1; then
+        systemctl stop --no-block "$unit" >>"$logs/greeter-patch-build.log" 2>&1 || :
+        unit_journal >"$logs/greeter-patch-journal.log" 2>&1 || :
+        fail 'local patch build failed or timed out (greeter-patch-journal.log)'
+        return 1
+    fi
+    unit_journal >"$logs/greeter-patch-journal.log" 2>&1 || :
+    build=$(readlink -e "$state/greeter-current") &&
+        [[ $build != "$greeter" && ${build%/*} == "$state/greeter" ]] ||
+        fail 'local patch build did not publish a new greeter-current' || return 1
+    printf '%s\n' plasma-login-manager | cmp -s - "$build/LOCAL_PATCHES" ||
+        fail 'LOCAL_PATCHES must contain only plasma-login-manager' || return 1
+    binary=$build/plasma-login-greeter
+    [[ -f $binary && ! -L $binary && -x $binary && $(find "$binary" -user root ! -perm /022 -print) == "$binary" ]] ||
+        fail 'bundled plasma-login-greeter is missing or has unsafe ownership or permissions' || return 1
+    grep -Eq '^[0-9a-f]{64} [0-7]{4} plasma-login-greeter$' "$build/MANIFEST" ||
+        fail 'MANIFEST does not list plasma-login-greeter' || return 1
+
+    for role in "${theme_roles[@]}"; do
+        greeter_decision "$role" "$logs/greeter-local-$role.log" "patched: $build/plasma-login-$role" || return 1
+    done
+    greeter_decision kwin "$logs/greeter-local-kwin.log" "patched: $build/kwin_wayland"
+}
+
+test_greeter_local_cleanup() {
+    local rc=0 log=$logs/greeter-local-cleanup.log
+    {
+        if [[ $greeter_patch_added == yes ]]; then
+            "$tool" greeter remove-patch plasma-login-manager "$greeter_patch" || rc=1
+        fi
+        if ((${#theme_created_files[@]})); then
+            rm -f -- "${theme_created_files[@]}" || rc=1
+        fi
+        if ((${#theme_created_dirs[@]})); then
+            rmdir -- "${theme_created_dirs[@]}" || rc=1
+        fi
+    } >"$log" 2>&1
+    ((rc == 0)) || fail 'could not clean up the greeter fixtures (greeter-local-cleanup.log)'
 }
 
 test_greeter_disable() {
@@ -363,7 +474,7 @@ test_greeter_disable() {
         [[ ! -e $conf/greeter-enabled && ! -L $conf/greeter-enabled && ! -e $backup ]] &&
         cmp -s "$original" "$greeter_outputs" ||
         fail 'greeter disable did not restore the outputs (greeter-disable.log)' || return 1
-    greeter_decision "$logs/greeter-stock-after-disable.log" 'stock: greeter is disabled'
+    greeter_decision kwin "$logs/greeter-stock-after-disable.log" 'stock: greeter is disabled'
 }
 
 test_remove() {
@@ -426,11 +537,14 @@ check publish-reject test_publish_reject || :
 check hook test_hook || :
 check rollback test_rollback || :
 check greeter-build test_greeter_build || :
-check greeter-start-stock-before-enable greeter_decision "$logs/greeter-stock-before-enable.log" 'stock: greeter is disabled' || :
+check greeter-start-stock-before-enable greeter_decision kwin "$logs/greeter-stock-before-enable.log" 'stock: greeter is disabled' || :
 check greeter-enable-refused-v7 test_greeter_refused_v7 || :
 check greeter-enable test_greeter_enable || :
-check greeter-start-patched greeter_decision "$logs/greeter-patched.log" "patched: $greeter/kwin_wayland" || :
+check greeter-start-patched greeter_decision kwin "$logs/greeter-patched.log" "patched: $greeter/kwin_wayland" || :
 check greeter-start-stale test_greeter_stale || :
+check greeter-theme-fallback test_greeter_theme_fallback || :
+check greeter-local-patch test_greeter_local_patch || :
+check greeter-local-cleanup test_greeter_local_cleanup || :
 check greeter-disable test_greeter_disable || :
 [[ ! -d $state/logs ]] || cp -a "$state/logs" "$out/published-logs" || :
 [[ ! -d $state/greeter-logs ]] || cp -a "$state/greeter-logs" "$out/greeter-logs" || :
