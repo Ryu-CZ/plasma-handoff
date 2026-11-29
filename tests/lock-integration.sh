@@ -101,7 +101,13 @@ if [[ "${LOCK_TEST_PRIVATE:-0}" == 1 ]]; then
         cp "$XDG_CONFIG_HOME/kscreenlockerrc" "$session/config/"
         managed=0
         [[ $scenario != managed-denied ]] || managed=1
+        startup_export=0
+        if [[ $scenario == handoff ]]; then
+            startup_export=1
+            touch "$session/scenario-start"
+        fi
         KWIN_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER="$managed" \
+        PLASMA_HANDOFF_STARTUP_EXPORT="$startup_export" \
         HOME="$session" XDG_RUNTIME_DIR="$session/runtime" XDG_CONFIG_HOME="$session/config" \
             XDG_CACHE_HOME="$session/cache" XDG_DATA_HOME="$session/data" XDG_STATE_HOME="$session/state" \
             QT_QPA_PLATFORM=offscreen run_grouped 45 dbus-run-session --config-file="$tmp/dbus.conf" -- \
@@ -109,6 +115,21 @@ if [[ "${LOCK_TEST_PRIVATE:-0}" == 1 ]]; then
             LOCK_TEST_PRIVATE_PLASMASHELL="$KWIN_EXPERIMENTAL_LOCK_WALLPAPER_SHELL" \
             LOCK_TEST_PRIVATE_SCENARIO="$scenario" \
             "$kwin_bin/testLockScreen" testPlasmaWallpaperProducer
+        if [[ $scenario == handoff ]]; then
+            startup=$session/state/plasma-handoff/startup-$LOCK_TEST_OUTPUT_PREFIX-0.jpg
+            if [[ ! -f $startup ]]; then
+                echo "handoff: startup wallpaper export is missing: $startup" >&2
+                exit 1
+            fi
+            if [[ $startup -ot $session/scenario-start ]]; then
+                echo "handoff: startup wallpaper export predates the scenario: $startup" >&2
+                exit 1
+            fi
+            if [[ $(od -An -N3 -tx1 -- "$startup" | tr -d '[:space:]') != ffd8ff ]]; then
+                echo "handoff: startup wallpaper export is not a JPEG: $startup" >&2
+                exit 1
+            fi
+        fi
     done
     exit
 fi

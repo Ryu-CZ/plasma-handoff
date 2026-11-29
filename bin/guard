@@ -62,17 +62,19 @@ else
 fi
 user_config=$config
 readlink_cmd=readlink
+stat_cmd=/usr/bin/stat
+if [ "${PH_TEST:-0}" = 1 ]; then
+    stat_cmd=stat
+fi
 if [ "$mode" = system ]; then
     if [ "${PH_TEST:-0}" = 1 ]; then
         opt=${PH_SYSTEM_LIB:?}
         config=${PH_SYSTEM_CONFIG:?}
         root_uid=${PH_ROOT_UID:-0}
-        stat_cmd=stat
     else
         opt=/var/lib/plasma-handoff
         config=/etc/plasma-handoff
         root_uid=0
-        stat_cmd=/usr/bin/stat
         readlink_cmd=/usr/bin/readlink
     fi
 fi
@@ -313,6 +315,22 @@ read_env() {
     done <"$build/ENV"
 }
 
+select_startup_wallpaper() {
+    startup_file=$state/startup.jpg
+    if [ "$startup_wallpaper" = on ] && [ -f "$startup_file" ] && [ ! -L "$startup_file" ] &&
+        metadata=$("$stat_cmd" -c '%u %s' -- "$startup_file" 2>/dev/null) &&
+        [ "${metadata%% *}" = "$(id -u)" ] && [ "${metadata#* }" -le 41943040 ]; then
+        export KWIN_LOGIN_VM_WALLPAPER="$startup_file"
+        log "startup wallpaper: user $startup_file"
+    elif [ "$startup_wallpaper" = off ]; then
+        log 'startup wallpaper: off (setting)'
+    elif [ -n "${KWIN_LOGIN_VM_WALLPAPER:-}" ]; then
+        log "startup wallpaper: build $KWIN_LOGIN_VM_WALLPAPER"
+    else
+        log 'startup wallpaper: none'
+    fi
+}
+
 # Crash-loop guard: two patched starts of this build without a healthy
 # session recorded by the health check fall back to stock.
 attempts_file=$state/attempts/$id.$role
@@ -338,7 +356,9 @@ env_names=$(env | sed -n 's/^\(KWIN_TEST_[A-Za-z0-9_]*\)=.*/\1/p')
 for name in $env_names; do
     unset "$name"
 done
+[ "$role" != kwin ] || unset KWIN_LOGIN_VM_WALLPAPER
 read_env apply
+[ "$role" != kwin ] || select_startup_wallpaper
 
 if [ "$layout" != rpath ]; then
     export LD_LIBRARY_PATH="$build/lib"

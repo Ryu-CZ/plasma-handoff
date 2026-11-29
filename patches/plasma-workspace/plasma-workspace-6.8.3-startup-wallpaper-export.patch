@@ -1,0 +1,248 @@
+diff --git a/shell/CMakeLists.txt b/shell/CMakeLists.txt
+index 5b0d063..d16c236 100644
+--- a/shell/CMakeLists.txt
++++ b/shell/CMakeLists.txt
+@@ -145,6 +145,7 @@ target_link_libraries(plasmashell PRIVATE
+  Plasma::Plasma
+  Plasma::PlasmaQuick
+  PW::KWorkspace
++ Qt::Concurrent
+  Qt::GuiPrivate # qpa/qplatformwindow_p.h
+  Qt::Quick
+  Qt::DBus
+diff --git a/shell/autotests/CMakeLists.txt b/shell/autotests/CMakeLists.txt
+index cabb3bf..4f9ea91 100644
+--- a/shell/autotests/CMakeLists.txt
++++ b/shell/autotests/CMakeLists.txt
+@@ -37,6 +37,7 @@ MACRO(PLASMASHELL_UNIT_TESTS)
+                add_executable(${_testname} ${test_SRCS})
+                target_link_libraries(${_testname} lockwallpaperconnection)
+                target_link_libraries(${_testname}
++                            Qt::Concurrent
+                             Qt::Test
+                             Qt::Gui
+                             Qt::WaylandClient
+diff --git a/shell/desktopview.cpp b/shell/desktopview.cpp
+index 96e2bd5..6e08515 100644
+--- a/shell/desktopview.cpp
++++ b/shell/desktopview.cpp
+@@ -10,18 +10,27 @@
+ #include "screenpool.h"
+ #include "shellcorona.h"
+ 
++#include <QByteArrayView>
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+ #include <QDBusPendingCall>
++#include <QDir>
++#include <QFile>
+ #include <QGuiApplication>
++#include <QHash>
++#include <QImage>
+ #include <QOpenGLShaderProgram>
+ #include <QQmlContext>
+ #include <QQmlEngine>
+ #include <QQmlPropertyMap>
+ #include <QQuickItem>
+ #include <QQuickItemGrabResult>
++#include <QScopeGuard>
+ #include <QScreen>
++#include <QStandardPaths>
++#include <QThreadPool>
+ #include <QTimer>
++#include <QtConcurrentRun>
+ 
+ #include <PlasmaQuick/AppletQuickItem>
+ 
+@@ -36,8 +45,147 @@
+ 
+ #include <LayerShellQt/Window>
+ 
++#include <cerrno>
++#include <cstdio>
++#include <fcntl.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
+ using namespace Qt::StringLiterals;
+ 
++namespace
++{
++bool s_exportStartupWallpaper = false;
++
++bool saveStartupWallpaper(int directory, const QString &fileName, const QImage &frame)
++{
++    const QByteArray name = QFile::encodeName(fileName);
++    const QByteArray temporary = name + ".tmp";
++    // The directory is locked. Remove any temporary file left by an interrupted export.
++    if (unlinkat(directory, temporary.constData(), 0) != 0 && errno != ENOENT) {
++        return false;
++    }
++    const int fd = openat(directory, temporary.constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++    if (fd < 0) {
++        return false;
++    }
++    auto removeTemporary = qScopeGuard([&] {
++        unlinkat(directory, temporary.constData(), 0);
++    });
++    QFile file;
++    if (!file.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
++        close(fd);
++        return false;
++    }
++    if (fchmod(fd, 0600) != 0 || !frame.save(&file, "JPEG", 90) || !file.flush()) {
++        return false;
++    }
++    file.close();
++    if (file.error() != QFileDevice::NoError || renameat(directory, temporary.constData(), directory, name.constData()) != 0) {
++        return false;
++    }
++    removeTemporary.dismiss();
++    return true;
++}
++
++class StartupWallpaperExporter
++{
++public:
++    StartupWallpaperExporter()
++    {
++        m_worker.setMaxThreadCount(1);
++        // Finish image I/O before QApplication tears down its plugins.
++        auto *app = QCoreApplication::instance();
++        QObject::connect(app, &QCoreApplication::aboutToQuit, app, [this] {
++            m_worker.waitForDone();
++        });
++    }
++
++    void enqueue(const QImage &frame, const QString &output, bool primary)
++    {
++        // QImage is implicitly shared. The worker holds a copy and never uses the view.
++        (void)QtConcurrent::run(&m_worker, [this, frame, output, primary] {
++            write(frame, output, primary);
++        });
++    }
++
++private:
++    void warnOnce(const QString &path)
++    {
++        if (!m_warned) {
++            qCWarning(PLASMASHELL) << "Could not export startup wallpaper:" << path;
++            m_warned = true;
++        }
++    }
++
++    void write(const QImage &frame, const QString &output, bool primary)
++    {
++        if (output.isEmpty() || output.contains(u'/') || output.contains(QChar::Null)) {
++            warnOnce(output);
++            return;
++        }
++        const QString outputFile = u"startup-"_s + output + ".jpg"_L1;
++        const QString primaryFile = u"startup.jpg"_s;
++        const QByteArrayView pixels(reinterpret_cast<const char *>(frame.constBits()), frame.sizeInBytes());
++        const size_t hash = qHashMulti(qHash(pixels), frame.width(), frame.height());
++        const auto unchanged = [this, hash](const QString &name) {
++            const auto it = m_exportedHashes.constFind(name);
++            return it != m_exportedHashes.constEnd() && *it == hash;
++        };
++        if (unchanged(outputFile) && (!primary || unchanged(primaryFile))) {
++            return;
++        }
++
++        const QString stateHome = QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation);
++        const QString path = stateHome + "/plasma-handoff"_L1;
++        const QByteArray encodedPath = QFile::encodeName(path);
++        if (stateHome.isEmpty() || !QDir().mkpath(stateHome) || (mkdir(encodedPath.constData(), 0700) != 0 && errno != EEXIST)) {
++            warnOnce(path);
++            return;
++        }
++        const int directory = open(encodedPath.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++        if (directory < 0) {
++            warnOnce(path);
++            return;
++        }
++        const auto closeDirectory = qScopeGuard([directory] {
++            close(directory);
++        });
++        if (flock(directory, LOCK_EX | LOCK_NB) != 0 || fchmod(directory, 0700) != 0) {
++            warnOnce(path);
++            return;
++        }
++
++        const auto save = [&](const QString &name) {
++            if (unchanged(name)) {
++                return;
++            }
++            if (saveStartupWallpaper(directory, name, frame)) {
++                m_exportedHashes.insert(name, hash);
++            } else {
++                warnOnce(path + u'/' + name);
++            }
++        };
++        save(outputFile);
++        if (primary) {
++            save(primaryFile);
++        }
++    }
++
++    QHash<QString, size_t> m_exportedHashes;
++    bool m_warned = false;
++    // Join the worker before destroying its state. Jobs run in submission order.
++    QThreadPool m_worker;
++};
++}
++
++void DesktopView::initializeStartupWallpaperExport()
++{
++    s_exportStartupWallpaper = qgetenv("PLASMA_HANDOFF_STARTUP_EXPORT") == "1";
++    qunsetenv("PLASMA_HANDOFF_STARTUP_EXPORT");
++}
++
+ DesktopView::DesktopView(Plasma::Corona *corona, QScreen *targetScreen)
+     : PlasmaQuick::ContainmentView(corona, nullptr)
+     , m_accentColor(Qt::transparent)
+@@ -319,6 +467,10 @@ void DesktopView::publishLockWallpaper()
+             if (output) {
+                 if (connection->output(screenToFollow()->name()) == output && connection->submit(*output, frame)) {
+                     m_privateWallpaperOutput = output;
++                    if (s_exportStartupWallpaper) {
++                        static StartupWallpaperExporter exporter;
++                        exporter.enqueue(frame, screenToFollow()->name(), screenToFollow() == QGuiApplication::primaryScreen());
++                    }
+                 }
+             } else if (!connection->hasConnection() && qEnvironmentVariableIntValue("PLASMA_EXPERIMENTAL_LOCK_WALLPAPER") == 1) {
+                 m_publishedWallpaperOutput = screenToFollow()->name();
+diff --git a/shell/desktopview.h b/shell/desktopview.h
+index 4eb8961..0a5f9d0 100644
+--- a/shell/desktopview.h
++++ b/shell/desktopview.h
+@@ -64,6 +64,8 @@ public:
+     explicit DesktopView(Plasma::Corona *corona, QScreen *targetScreen = nullptr);
+     ~DesktopView() override;
+ 
++    static void initializeStartupWallpaperExport();
++
+     /*This is different from screen() as is always there, even if the window is
+       temporarily outside the screen or if is hidden: only plasmashell will ever
+       change this property, unlike QWindow::screen()*/
+diff --git a/shell/main.cpp b/shell/main.cpp
+index d60017b..dcf7aeb 100644
+--- a/shell/main.cpp
++++ b/shell/main.cpp
+@@ -8,6 +8,7 @@
+ */
+ 
+ #include "debug.h"
++#include "desktopview.h"
+ #include "lockwallpaperconnection.h"
+ #include "shellcorona.h"
+ #include "softwarerendernotifier.h"
+@@ -105,6 +106,7 @@ int main(int argc, char *argv[])
+     // The gains are minimal, disable until it's fixed.
+     QCoreApplication::setAttribute(Qt::AA_DisableShaderDiskCache);
+ 
++    DesktopView::initializeStartupWallpaperExport();
+     const bool inheritedWaylandSocket = qEnvironmentVariableIsSet("WAYLAND_SOCKET");
+     const int wallpaperFd = LockWallpaperConnection::takeInheritedFd("PLASMA_PRIVATE_LOCK_WALLPAPER_FD");
+     const int testGrantSocket = LockWallpaperConnection::takeInheritedFd("PLASMA_TEST_LOCK_WALLPAPER_GRANT_SOCKET");

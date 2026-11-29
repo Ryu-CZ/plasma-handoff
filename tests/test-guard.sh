@@ -41,12 +41,13 @@ kwin KWIN_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER=1
 kwin KSCREENLOCKER_EXPERIMENTAL_WALLPAPER_UNDERLAY=1
 kwin KWIN_LOGIN_VM_WALLPAPER=@BUILD@/wallpaper.jpg
 plasmashell PLASMA_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER=1
+plasmashell PLASMA_HANDOFF_STARTUP_EXPORT=1
 EOF
 }
 
 run_guard() {
     # Fixed outer environment, as the user manager would provide it.
-    env -i HOME="$W/home" PATH=/usr/bin:/bin XDG_DATA_DIRS=/usr/local/share:/usr/share \
+    env -i HOME="$W/home" PATH="${GUARD_PATH:-/usr/bin:/bin}" XDG_DATA_DIRS=/usr/local/share:/usr/share \
         LD_LIBRARY_PATH=/outer/lib KWIN_TEST_MANAGED_LOCKED_REVOCATION=1 KWIN_TEST_OTHER=x \
         INVOCATION_ID="${INVOCATION:-inv-kwin-1}" FAKE_KWIN_INVOCATION="${FAKE_KWIN_INVOCATION:-}" \
         PH_TEST=1 PH_OPT="$PH_OPT" PH_STATE="$PH_STATE" PH_CONFIG="$PH_CONFIG" \
@@ -66,10 +67,12 @@ expect_contains "$out" "RAN patched-kwin-b1 --xwayland"
 expect_contains "$out" "ENV LD_LIBRARY_PATH=$W/opt/builds/b1/lib"
 expect_contains "$out" "ENV PATH=$W/opt/builds/b1/bin:/usr/bin:/bin"
 expect_contains "$out" "ENV KWIN_LOGIN_VM_WALLPAPER=$W/opt/builds/b1/wallpaper.jpg"
+expect_contains "$out" "startup wallpaper: build $W/opt/builds/b1/wallpaper.jpg"
 expect_contains "$out" "ENV KWIN_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER=1"
 expect_contains "$out" "ENV KSCREENLOCKER_EXPERIMENTAL_WALLPAPER_UNDERLAY=1"
 expect_not_contains "$out" "KWIN_TEST_"
 expect_not_contains "$out" "PLASMA_EXPERIMENTAL"
+expect_not_contains "$out" "PLASMA_HANDOFF_STARTUP_EXPORT"
 expect_eq "$(decision kwin mode)" patched
 expect_eq "$(decision kwin build)" "$W/opt/builds/b1"
 expect_eq "$(decision kwin invocation)" inv-kwin-1
@@ -82,6 +85,7 @@ expect_contains "$out" "RAN patched-plasmashell-b1 --no-respawn"
 expect_contains "$out" "ENV XDG_DATA_DIRS=$W/opt/builds/b1/share:/usr/local/share:/usr/share"
 expect_contains "$out" "ENV PATH=/usr/bin:/bin"
 expect_contains "$out" "ENV PLASMA_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER=1"
+expect_contains "$out" "ENV PLASMA_HANDOFF_STARTUP_EXPORT=1"
 expect_not_contains "$out" "KWIN_LOGIN_VM_WALLPAPER"
 
 # A build with LAYOUT=rpath gets the flags and none of the path variables.
@@ -125,10 +129,58 @@ expect_not_contains "$out" "MANAGED_LOCK"
 
 t config-startup-wallpaper-off
 setup confstart; echo 'startup_wallpaper=off' >"$W/config/plasma-handoff.conf"
+touch "$W/state/startup.jpg"
 out=$(run_guard kwin --xwayland)
 expect_contains "$out" "RAN patched-kwin-b1"
-expect_not_contains "$out" "KWIN_LOGIN_VM_WALLPAPER"
+expect_not_contains "$out" "ENV KWIN_LOGIN_VM_WALLPAPER"
+expect_contains "$out" "startup wallpaper: off (setting)"
 expect_contains "$out" "ENV KWIN_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER=1"
+
+t startup-wallpaper-user
+setup user-startup
+truncate -s 41943040 "$W/state/startup.jpg"
+out=$(run_guard kwin --xwayland)
+expect_contains "$out" "ENV KWIN_LOGIN_VM_WALLPAPER=$W/state/startup.jpg"
+expect_contains "$out" "startup wallpaper: user $W/state/startup.jpg"
+
+t startup-wallpaper-user-without-build-fallback
+setup user-startup-only
+touch "$W/state/startup.jpg"
+sed -i '/^kwin KWIN_LOGIN_VM_WALLPAPER=/d' "$W/opt/builds/b1/ENV"
+out=$(run_guard kwin --xwayland)
+expect_contains "$out" "ENV KWIN_LOGIN_VM_WALLPAPER=$W/state/startup.jpg"
+
+t startup-wallpaper-symlink
+setup symlink-startup
+touch "$W/state/other.jpg"
+ln -s other.jpg "$W/state/startup.jpg"
+out=$(run_guard kwin --xwayland)
+expect_contains "$out" "ENV KWIN_LOGIN_VM_WALLPAPER=$W/opt/builds/b1/wallpaper.jpg"
+expect_contains "$out" "startup wallpaper: build $W/opt/builds/b1/wallpaper.jpg"
+
+t startup-wallpaper-too-large
+setup large-startup
+truncate -s 41943041 "$W/state/startup.jpg"
+out=$(run_guard kwin --xwayland)
+expect_contains "$out" "ENV KWIN_LOGIN_VM_WALLPAPER=$W/opt/builds/b1/wallpaper.jpg"
+expect_contains "$out" "startup wallpaper: build $W/opt/builds/b1/wallpaper.jpg"
+
+t startup-wallpaper-wrong-owner
+setup wrong-owner-startup
+touch "$W/state/startup.jpg"
+cat >"$W/bin/stat" <<'EOF'
+#!/bin/sh
+if [ "$4" = "$PH_STATE/startup.jpg" ]; then
+    owner=$(id -u)
+    echo "$((owner + 1)) 0"
+else
+    exec /usr/bin/stat "$@"
+fi
+EOF
+chmod +x "$W/bin/stat"
+out=$(GUARD_PATH="$W/bin:/usr/bin:/bin" run_guard kwin --xwayland)
+expect_contains "$out" "ENV KWIN_LOGIN_VM_WALLPAPER=$W/opt/builds/b1/wallpaper.jpg"
+expect_contains "$out" "startup wallpaper: build $W/opt/builds/b1/wallpaper.jpg"
 
 t config-off-removes-inherited
 setup confinherit; echo 'lock=off' >"$W/config/plasma-handoff.conf"
