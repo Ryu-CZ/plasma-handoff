@@ -4,6 +4,23 @@ Dated results, newest first. Current state is in the [README](../README.md).
 
 ## 2026-11-29
 
+### Greeter flavour and logout holder: VM package test 20 of 20
+
+Package `r14.g157bb82`, guest image with plasma-login-manager, 1243 s.
+- Both flavours were built, gated and published: session
+  `…-f0bdf458`, greeter `…-kwin6.8.3-plm6.8.3-42de4c6e`.
+- Greeter gate: the headless greeter KWin logged `logout-holder backdrop: first
+  paint`. plasma-login-wallpaper registered on a private bus.
+- `greeter-start` as user plasmalogin: stock before enable. `enable` was
+  refused while a v7 file existed, then worked. After enable it chose the
+  patched copy. With a PACKAGES mismatch it gave stock ("package changed").
+  `disable` and removal passed.
+- The guest has no network. A `plasma-login-manager.git` mirror had to be
+  seeded from a local clone first; the first run stopped at that.
+
+Not tested: a real logout to the login screen (needs a display), restart and
+shutdown with the packaged holder.
+
 ### Startup wallpaper export: gated in the VM
 
 Package `r10.gfe625d1` (patch `startup-wallpaper-export`). Same VM package
