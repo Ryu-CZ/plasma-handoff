@@ -1,0 +1,133 @@
+diff --git a/src/scene/workspacescene.cpp b/src/scene/workspacescene.cpp
+index d537b3e..024e3bd 100644
+--- a/src/scene/workspacescene.cpp
++++ b/src/scene/workspacescene.cpp
+@@ -74,8 +74,10 @@
+ #include "scene/rootitem.h"
+ #include "scene/surfaceitem.h"
+ #include "scene/windowitem.h"
++#include "utils/common.h"
+ #include "utils/envvar.h"
+ #include "wayland/seat.h"
++#include "wayland/surface.h"
+ #include "wayland_server.h"
+ #include "window.h"
+ #include "workspace.h"
+@@ -84,6 +86,7 @@
+ #include <KLocalizedString>
+ #include <KScreenLocker/KsldApp>
+ #include <QAction>
++#include <QElapsedTimer>
+ #include <QImageReader>
+ #include <QTimer>
+ #include <QtMath>
+@@ -117,6 +120,16 @@ WorkspaceScene::WorkspaceScene()
+                 };
+                 connect(ScreenLocker::KSldApp::self(), &ScreenLocker::KSldApp::aboutToLock, this, retire);
+                 QTimer::singleShot(10000, this, retire);
++                // Plasma can map its desktop with a black first frame and only
++                // paint the wallpaper after KSplash has gone. Keep the closed
++                // splash on screen until the desktop has presented again.
++                connect(workspace(), &Workspace::windowAdded, this, [this](Window *window) {
++                    if (window->resourceClass() == QLatin1String("ksplashqml")) {
++                        connect(window, &Window::closed, this, [this, window] {
++                            holdClosedSplash(window);
++                        });
++                    }
++                });
+             }
+         }
+     }
+@@ -851,6 +864,80 @@ bool WorkspaceScene::finalPaintScreen(const RenderTarget &renderTarget, const Re
+     }
+ }
+ 
++namespace
++{
++// Keeps a closed KSplash window painted until every desktop window present at
++// close time has committed a buffer, a lock starts, or five seconds pass.
++class ClosedSplashHold : public QObject
++{
++public:
++    ClosedSplashHold(Window *splash, const QList<SurfaceInterface *> &desktops, std::function<void()> repaint)
++        : m_splash(splash)
++        , m_pending(desktops.begin(), desktops.end())
++        , m_repaint(std::move(repaint))
++    {
++        m_elapsed.start();
++        m_splash->ref();
++        for (SurfaceInterface *surface : desktops) {
++            connect(surface, &SurfaceInterface::committed, this, [this, surface] {
++                if (surface->buffer()) {
++                    settle(surface, "desktop presented");
++                }
++            });
++            connect(surface, &QObject::destroyed, this, [this, surface] {
++                settle(surface, "desktop gone");
++            });
++        }
++        connect(ScreenLocker::KSldApp::self(), &ScreenLocker::KSldApp::aboutToLock, this, [this] {
++            release("lock");
++        });
++        QTimer::singleShot(5000, this, [this] {
++            release("timed out");
++        });
++    }
++
++private:
++    void settle(SurfaceInterface *surface, const char *reason)
++    {
++        if (m_pending.remove(surface) && m_pending.isEmpty()) {
++            release(reason);
++        }
++    }
++
++    void release(const char *reason)
++    {
++        if (!m_splash) {
++            return;
++        }
++        qCInfo(KWIN_CORE) << "Startup: released the closed splash:" << reason << "after" << m_elapsed.elapsed() << "ms";
++        std::exchange(m_splash, nullptr)->unref();
++        m_repaint();
++        deleteLater();
++    }
++
++    Window *m_splash;
++    QSet<SurfaceInterface *> m_pending;
++    std::function<void()> m_repaint;
++    QElapsedTimer m_elapsed;
++};
++}
++
++void WorkspaceScene::holdClosedSplash(Window *splash)
++{
++    QList<SurfaceInterface *> desktops;
++    for (Window *window : workspace()->windows()) {
++        if (window->isDesktop() && !window->isDeleted() && window->surface()) {
++            desktops.append(window->surface());
++        }
++    }
++    qCInfo(KWIN_CORE) << "Startup: splash closed over" << desktops.size() << "desktop window(s)";
++    if (!desktops.isEmpty()) {
++        new ClosedSplashHold(splash, desktops, [this] {
++            addRepaintFull();
++        });
++    }
++}
++
+ bool WorkspaceScene::paintStartupWallpaper(const RenderTarget &target, const RenderViewport &viewport, const Region &region)
+ {
+     if (!m_startupWallpaper || region.isEmpty() || waylandServer()->isScreenLocked()) {
+diff --git a/src/scene/workspacescene.h b/src/scene/workspacescene.h
+index c65bdf8..d5b6451 100644
+--- a/src/scene/workspacescene.h
++++ b/src/scene/workspacescene.h
+@@ -125,6 +125,7 @@ private:
+     ImageItem *lockWallpaper() const;
+     [[nodiscard]] bool paintLockWallpaper(const RenderTarget &target, const RenderViewport &viewport, const Region &region, ItemRenderer *renderer);
+     bool paintStartupWallpaper(const RenderTarget &target, const RenderViewport &viewport, const Region &region);
++    void holdClosedSplash(Window *splash);
+ 
+     std::unique_ptr<ImageItem> m_startupWallpaper;
+     PaintContext m_paintContext;

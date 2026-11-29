@@ -1,0 +1,1230 @@
+#!/usr/bin/env bash
+# plasma-handoff: background maintenance of the patched Plasma build.
+#
+#   plasma-handoff status            what the next login would start, and why
+#   plasma-handoff maint [--force] [--dry-run]
+#                                     compare, rebuild, test, stage, switch
+#   plasma-handoff rollback          swap current and previous build
+#   plasma-handoff reset             clear crash-loop counters
+#   plasma-handoff health [--watch]  check the running session, reset counters,
+#                                     record loaded packages for the next build
+#   plasma-handoff greeter           check the login-screen bundle (read only)
+#   plasma-handoff observe           record packages the running session loads
+#
+# See DESIGN.md. Never needs root; never touches running processes.
+set -euo pipefail
+
+# A shell inside a session of an older build may carry its library path, which
+# would change what ldd and the tests see.
+unset LD_LIBRARY_PATH
+
+self_dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+if [[ -d $self_dir/config ]]; then
+    config_dir=$self_dir/config            # installed layout
+else
+    config_dir=$self_dir/../config         # repository layout
+fi
+guard=$self_dir/guard
+
+# Paths can be redirected for the self-tests only.
+if [[ ${PH_TEST:-0} == 1 ]]; then
+    opt=${PH_OPT:?} state=${PH_STATE:?} config=${PH_CONFIG:?}
+    pacman_local=${PH_PACMAN_LOCAL:?} pacman_lock=${PH_PACMAN_LOCK:?}
+    runtime=${PH_RUNTIME:?} work=${PH_WORK:?} holder=${PH_HOLDER:?}
+    power=${PH_POWER:?} pacman_cmd=${PH_PACMAN:?} notify_cmd=${PH_NOTIFY:?}
+    systemctl_cmd=${PH_SYSTEMCTL:?} stock_prefix=${PH_STOCK_PREFIX:-}
+    idle_secs=${PH_IDLE_SECS:-0} idle_max=${PH_IDLE_MAX:-5}
+    config_dir=${PH_CONFIG_DIR:-$config_dir} ccache_cmd=${PH_CCACHE:?}
+else
+    opt=$HOME/.local/opt/plasma-handoff
+    state=${XDG_STATE_HOME:-$HOME/.local/state}/plasma-handoff
+    config=${XDG_CONFIG_HOME:-$HOME/.config}/plasma-handoff
+    pacman_local=/var/lib/pacman/local pacman_lock=/var/lib/pacman/db.lck
+    runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/plasma-handoff
+    work=${XDG_CACHE_HOME:-$HOME/.cache}/plasma-handoff-maint
+    holder=/usr/local/lib/logout-holder
+    power=/sys/class/power_supply pacman_cmd=pacman notify_cmd=notify-send
+    systemctl_cmd=systemctl stock_prefix= ccache_cmd=/usr/bin/ccache
+    idle_secs=60 idle_max=3600
+fi
+
+# shellcheck source=../config/stack.conf
+source "$config_dir/stack.conf"
+# shellcheck source=../config/tests.conf
+source "$config_dir/tests.conf"
+
+# ---------------------------------------------------------------- helpers
+
+now() { date +%s; }
+
+event() {
+    mkdir -p "$state"
+    printf '%s %s\n' "$(date -Is)" "$*" >>"$state/events.log"
+}
+
+say() {
+    echo "$*"
+    event "$*"
+}
+
+# One notification per state change: a category holds the key it last
+# notified; the same key again is silent, clear_state re-arms it.
+notify_state() {
+    local category=$1 key=$2 message=$3 urgency=${4:-normal}
+    local f=$state/notified/$category
+    mkdir -p "$state/notified"
+    if [[ -r $f && $(head -n 1 "$f") == "$key" ]]; then
+        return 0
+    fi
+    printf '%s\n%s\n' "$key" "$message" >"$f"
+    event "notify[$category]: $message"
+    "$notify_cmd" -a "Plasma handoff" -u "$urgency" "Plasma handoff" "$message" >/dev/null 2>&1 || true
+}
+
+clear_state() {
+    rm -f "$state/notified/$1"
+}
+
+hash() { sha256sum | cut -c1-"${1:-64}"; }
+
+# Installed version (version-pkgrel) of a package, from the local database.
+pkg_version() {
+    local d name
+    for d in "$pacman_local/$1"-*/; do
+        [[ -r $d/desc ]] || continue
+        name=$(sed -n '/^%NAME%$/{n;p;q}' "$d/desc")
+        [[ $name == "$1" ]] || continue
+        sed -n '/^%VERSION%$/{n;p;q}' "$d/desc"
+        return 0
+    done
+    return 1
+}
+
+upstream_version() {
+    local v
+    v=$(pkg_version "$1") || return 1
+    v=${v#*:}
+    echo "${v%-*}"
+}
+
+stamp_name() { echo "${1%-*-*}"; }
+
+# Lines of a build's STAMP whose package is not installed at that version.
+stamp_diff() {
+    local line name now_v rc=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ -z $line || $line == \#* ]] && continue
+        [[ -d $pacman_local/$line ]] && continue
+        name=$(stamp_name "$line")
+        now_v=$(pkg_version "$name") || now_v=removed
+        echo "$name ${line#"$name"-} -> $now_v"
+        rc=1
+    done <"$1/STAMP"
+    return $rc
+}
+
+current_build() {
+    [[ -L $opt/current ]] || return 1
+    readlink -f "$opt/current"
+}
+
+previous_build() {
+    [[ -L $opt/previous ]] || return 1
+    readlink -f "$opt/previous"
+}
+
+# Package owning each file, as "file<TAB>package" (one pacman call).
+owners() {
+    (($#)) || return 0
+    { "$pacman_cmd" -Qo "$@" 2>/dev/null || true; } |
+        sed -n 's/^\(.*\) is owned by \([^ ]*\) .*$/\1\t\2/p'
+}
+
+qt_linked() {
+    [[ ${1##*/} == libQt6* ]] && return 0
+    readelf -d "$1" 2>/dev/null | grep -q 'NEEDED.*\[libQt6'
+}
+
+links_replaced() {
+    local s
+    for s in "${REPLACED_SONAMES[@]}"; do
+        readelf -d "$1" 2>/dev/null | grep -qF "NEEDED) Shared library: [$s]" && return 0
+    done
+    return 1
+}
+
+# ELF files of a staged build.
+build_elves() {
+    local f
+    find "$1/bin" "$1/lib" -type f 2>/dev/null | sort | while IFS= read -r f; do
+        [[ $(head -c 4 "$f" | od -An -c | tr -d ' ') == 177ELF ]] && echo "$f"
+    done
+}
+
+build_executables() {
+    find "$1/bin" "$1/lib/libexec" -type f -perm -u+x 2>/dev/null | sort
+}
+
+# ldd as the guard's environment resolves a staged build: builds with a LAYOUT
+# file find their libraries by RPATH, older ones need LD_LIBRARY_PATH.
+# $1 build, $2... ldd arguments
+build_ldd() {
+    local root=$1
+    shift
+    if [[ -e $root/LAYOUT ]]; then
+        ldd "$@"
+    else
+        LD_LIBRARY_PATH=$root/lib ldd "$@"
+    fi
+}
+
+# Replaced libraries that ldd output $2 takes from outside build $1, although
+# the build ships them.
+stock_instead_of_build() {
+    local root=$1 s path
+    for s in "${REPLACED_SONAMES[@]}"; do
+        [[ -e $root/lib/$s ]] || continue
+        path=$(awk -v s="$s" '$1 == s && $2 == "=>" {print $3}' <<<"$2")
+        [[ -z $path || $path != /* ]] && continue
+        [[ $(readlink -f "$path") == "$(readlink -f "$root")"/* ]] ||
+            echo "$s resolves to $path instead of the build"
+    done
+}
+
+# Libraries the build resolves under the guard's environment, outside the build.
+closure_libs() {
+    local root=$1 f
+    build_elves "$root" | while IFS= read -r f; do
+        build_ldd "$root" "$f" 2>/dev/null || true
+    done | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' |
+        while IFS= read -r f; do readlink -f "$f"; done | grep -v "^$root/" | sort -u
+}
+
+# Linkage problems under the guard's environment (D1): missing libraries,
+# unresolved versioned symbols, anything resolving into $HOME outside the build,
+# a replaced library taken from the system.
+linkage_problems() {
+    local root=$1 f out
+    while IFS= read -r f; do
+        out=$(build_ldd "$root" -r "$f" 2>&1) || true
+        grep -E 'not found|undefined symbol' <<<"$out" | sed "s|^|${f#"$root"/}: |" || true
+        if [[ -e $root/LAYOUT ]]; then
+            stock_instead_of_build "$root" "$out" | sed "s|^|${f#"$root"/}: |"
+        fi
+    done < <(build_executables "$root")
+    while IFS= read -r f; do
+        out=$(build_ldd "$root" "$f" 2>&1) || true
+        awk -v home="$HOME/" -v root="$root/" '$3 ~ "^" home && index($3, root) != 1 {print $3}' <<<"$out" |
+            sed "s|^|${f#"$root"/}: resolves outside the build: |" || true
+    done < <(build_elves "$root")
+}
+
+# Absolute paths compiled into a staged file that its stock counterpart
+# does not also contain must exist (paths into the build itself are checked
+# inside the staging directory). Source and header paths from assertions
+# are ignored.
+compiled_paths() {
+    strings -n 6 "$1" 2>/dev/null | grep -oE '^/(usr|etc|opt|home|var)/[A-Za-z0-9._/+-]+$' |
+        grep -vE '^/usr/include/|\.(c|cc|cpp|h|hpp)$' | sort -u || true
+}
+
+stock_counterpart() {
+    case ${1##*/} in
+    kwin_wayland | kwin_wayland_wrapper | plasmashell) echo "$stock_prefix/usr/bin/${1##*/}" ;;
+    kscreenlocker_greet | kscreenlocker_worker) echo "$stock_prefix/usr/lib/${1##*/}" ;;
+    *) echo "$stock_prefix/usr/lib/${1##*/}" ;;
+    esac
+}
+
+missing_compiled_paths() {
+    # $1 staging dir, $2 final dir
+    local root=$1 final=$2 f p stock check
+    while IFS= read -r f; do
+        stock=$(stock_counterpart "$f")
+        while IFS= read -r p; do
+            [[ -n $p ]] || continue
+            check=$p
+            [[ $p == "$final" || $p == "$final"/* ]] && check=$root${p#"$final"}
+            [[ -e $check ]] && continue
+            echo "${f#"$root"/}: compiled-in path $p does not exist"
+        done < <(comm -23 <(compiled_paths "$f") <(compiled_paths "$stock"))
+    done < <(build_elves "$root")
+}
+
+# Gated and informational package lists for a staged build (D1).
+write_inventory() {
+    local root=$1 lib pkg name v
+    local -A gated=() closure=()
+    while IFS=$'\t' read -r lib pkg; do
+        closure[$pkg]=1
+        if [[ $pkg == qt6-* ]] || qt_linked "$lib"; then gated[$pkg]=1; fi
+    done < <(owners $(closure_libs "$root"))
+    for name in "${FIXED_GATE[@]}"; do gated[$name]=1; done
+    if [[ -r $state/observed-gate ]]; then
+        while IFS= read -r name; do
+            [[ -n $name ]] && pkg_version "$name" >/dev/null && gated[$name]=1
+        done <"$state/observed-gate"
+    fi
+    : >"$root/STAMP"
+    for name in $(printf '%s\n' "${!gated[@]}" | sort); do
+        v=$(pkg_version "$name") || { echo "gated package $name is not installed" >&2; return 1; }
+        echo "$name-$v" >>"$root/STAMP"
+    done
+    : >"$root/CLOSURE"
+    for name in $(printf '%s\n' "${!closure[@]}" | sort); do
+        [[ -n ${gated[$name]:-} ]] && continue
+        v=$(pkg_version "$name") || v=unknown
+        echo "$name-$v" >>"$root/CLOSURE"
+    done
+}
+
+# Names whose installed versions define "the same inputs".
+# Names gated for a build with STAMP file $1 (default: the current build's).
+gate_names() {
+    local stamp=${1:-} cur
+    if [[ -z $stamp ]] && cur=$(current_build); then stamp=$cur/STAMP; fi
+    {
+        printf '%s\n' "${FIXED_GATE[@]}"
+        if [[ -n $stamp && -r $stamp ]]; then
+            while IFS= read -r l; do [[ -n $l && $l != \#* ]] && stamp_name "$l"; done <"$stamp"
+        fi
+        [[ -r $state/observed-gate ]] && cat "$state/observed-gate"
+        true
+    } | sort -u
+}
+
+config_hash() {
+    cat "$config_dir/stack.conf" "$config_dir/tests.conf" "$config_dir/session.env" | hash
+}
+
+# Fingerprint of everything a build depends on: config, pins, patches as
+# pinned, and installed versions of the gated packages. A build's KEY uses its
+# own STAMP ($1), so it still matches once that build is the current one.
+desired_key() {
+    local name
+    {
+        cat "$config_dir/stack.conf" "$config_dir/tests.conf" "$config_dir/session.env"
+        for name in $(gate_names "${1:-}"); do
+            echo "$name $(pkg_version "$name" || echo missing)"
+        done
+    } | hash
+}
+
+# After a rollback, $state/held describes the rejected build's inputs (its
+# config hash and STAMP). Prints its id while those are still the inputs maint
+# would build from; once the config or one of those packages changes, the hold
+# no longer applies.
+held_build() {
+    [[ -r $state/held/BUILD && -r $state/held/CONFIG && -r $state/held/STAMP ]] || return 1
+    [[ $(cat "$state/held/CONFIG") == "$(config_hash)" ]] || return 1
+    stamp_diff "$state/held" >/dev/null || return 1
+    cat "$state/held/BUILD"
+}
+
+release_hold() { rm -rf "$state/held"; }
+
+on_ac() {
+    local d any=0
+    for d in "$power"/*; do
+        [[ $(cat "$d/type" 2>/dev/null) == Mains ]] || continue
+        any=1
+        [[ $(cat "$d/online" 2>/dev/null) == 1 ]] && return 0
+    done
+    ((any == 0))
+}
+
+wait_pacman_idle() {
+    local start since
+    start=$(now) since=$(now)
+    while :; do
+        [[ -e $pacman_lock ]] && since=$(now)
+        (($(now) - since >= idle_secs)) && [[ ! -e $pacman_lock ]] && return 0
+        (($(now) - start >= idle_max)) && return 1
+        sleep 1
+    done
+}
+
+make_writable_and_remove() {
+    [[ -e $1 || -L $1 ]] || return 0
+    chmod -R u+w "$1" 2>/dev/null || true
+    rm -rf "$1"
+}
+
+repo_version() {
+    if [[ -r $self_dir/VERSION ]]; then
+        cat "$self_dir/VERSION"
+    else
+        git -C "$self_dir" describe --always --dirty 2>/dev/null || echo unknown
+    fi
+}
+
+# ---------------------------------------------------------------- pipeline
+# Each step_* function runs in its own subshell with errexit, so any
+# unexpected failure ends the step. `fail "<reason>" [failed|retry|rebase]`
+# records why. The self-tests may replace step functions (PH_HOOKS).
+
+fail() {
+    printf '%s\n' "$1" >"$run_dir/FAIL.reason"
+    printf '%s\n' "${2:-failed}" >"$run_dir/FAIL.kind"
+    return 1
+}
+
+# Our own mirror per component, seeded from the existing clone; the upstream
+# tag is fetched only when missing.
+step_sources() {
+    local run=$1 comp pkg ver mirror src entry repo_key path i=0 p tag patch_var
+    mkdir -p "$work/git" "$run/src" "$run/patches"
+    for comp in "${COMPONENTS[@]}"; do
+        pkg=${COMPONENT_PACKAGE[$comp]}
+        ver=$(upstream_version "$pkg") || fail "package $pkg not installed"
+        tag=v$ver
+        mirror=$work/git/$comp.git
+        if [[ ! -d $mirror ]]; then
+            git clone -q --mirror "${COMPONENT_SEED[$comp]}" "$mirror.tmp" &&
+                git -C "$mirror.tmp" remote set-url origin "${COMPONENT_UPSTREAM[$comp]}" &&
+                mv -T "$mirror.tmp" "$mirror" || fail "cannot seed $comp mirror from ${COMPONENT_SEED[$comp]}"
+        fi
+        if ! git -C "$mirror" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
+            git -C "$mirror" fetch -q --tags origin >>"$run/logs/fetch-$comp.log" 2>&1 ||
+                fail "cannot fetch $comp tags from ${COMPONENT_UPSTREAM[$comp]}" retry
+            git -C "$mirror" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null ||
+                fail "upstream has no tag $tag for $comp yet" retry
+        fi
+        src=$run/src/$comp
+        rm -rf "$src"
+        git clone -q --shared --no-checkout "$mirror" "$src"
+        git -C "$src" -c advice.detachedHead=false checkout -q "$tag"
+        echo "component $comp package $pkg-$(pkg_version "$pkg") tag $tag commit $(git -C "$src" rev-parse HEAD)" >>"$run/INPUTS"
+        patch_var="PATCHES_${comp//-/_}[@]"
+        i=0
+        for entry in "${!patch_var}"; do
+            i=$((i + 1))
+            repo_key=${entry%%:*} path=${entry#*:}
+            p=$run/patches/$comp-$(printf %02d $i).patch
+            git -C "${STACK_REPO[$repo_key]}" show "${STACK_PIN[$repo_key]}:$path" >"$p" 2>>"$run/logs/patch-$comp.log" ||
+                fail "patch $entry not found at ${STACK_PIN[$repo_key]}"
+            if ! git -C "$src" apply --check "$p" >>"$run/logs/patch-$comp.log" 2>&1; then
+                local first
+                first=$(grep -m1 -oE 'patch failed: [^:]+' "$run/logs/patch-$comp.log" | cut -d' ' -f3 || true)
+                fail "rebase needed: $comp $tag, patch $path does not apply${first:+ (first failing file: $first)}" rebase
+            fi
+            git -C "$src" apply "$p"
+            echo "patch $comp $i $entry sha256 $(sha256sum <"$p" | cut -c1-64)" >>"$run/INPUTS"
+        done
+    done
+    for repo_key in "${!STACK_PIN[@]}"; do
+        echo "pin $repo_key ${STACK_REPO[$repo_key]} ${STACK_PIN[$repo_key]}" >>"$run/INPUTS"
+    done
+}
+
+step_deps() {
+    local run=$1 d
+    if [[ ! -d $work/deps ]]; then
+        rm -rf "$work/deps.tmp"
+        mkdir -p "$work/deps.tmp"
+        cp -a "$DEPS_SEED/prefix" "$DEPS_SEED/vulkan-headers" "$work/deps.tmp/" ||
+            fail "cannot copy build dependencies from $DEPS_SEED"
+        for d in plasma-wayland-protocols vulkan-headers; do
+            git -C "$DEPS_SEED/$d" rev-parse HEAD >"$work/deps.tmp/$d.commit" 2>/dev/null || echo unknown >"$work/deps.tmp/$d.commit"
+        done
+        mv -T "$work/deps.tmp" "$work/deps"
+    fi
+    for d in plasma-wayland-protocols vulkan-headers; do
+        echo "dep $d $(cat "$work/deps/$d.commit")" >>"$run/INPUTS"
+    done
+}
+
+# Parallel compile jobs, decided at each compile: on AC all CPUs but one, which
+# stays free for the desktop; on battery (unplugged during a run) half of them.
+build_jobs() {
+    local cpus jobs
+    cpus=$(nproc)
+    if on_ac; then jobs=$((cpus - 1)); else jobs=$((cpus / 2)); fi
+    echo $((jobs > 0 ? jobs : 1))
+}
+
+# Compiles with ccache when it is installed; it is never required. Each run
+# has its own source tree, so paths below it are hashed as relative ones.
+setup_ccache() {
+    ccache_args=()
+    [[ -x $ccache_cmd ]] || return 0
+    export CCACHE_DIR=$work/ccache CCACHE_BASEDIR=$1 CCACHE_NOHASHDIR=1
+    ccache_args=("-DCMAKE_C_COMPILER_LAUNCHER=$ccache_cmd" "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccache_cmd")
+}
+
+compile() {
+    # $1 run, $2 component, $3... extra cmake --build args
+    local run=$1 comp=$2 jobs
+    shift 2
+    jobs=$(build_jobs)
+    echo "compiling $comp with $jobs jobs" >>"$run/logs/build-$comp.log"
+    cmake --build "$run/build/$comp" --parallel "$jobs" "$@" >>"$run/logs/build-$comp.log" 2>&1
+}
+
+cmake_build() {
+    # $1 run, $2 component, $3... extra cmake args (including the prefix)
+    local run=$1 comp=$2 log
+    shift 2
+    log=$run/logs/build-$comp.log
+    echo "cmake $comp $*" >>"$run/INPUTS"
+    cmake -S "$run/src/$comp" -B "$run/build/$comp" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH="$work/deps/prefix" "${ccache_args[@]}" "$@" >"$log" 2>&1
+}
+
+# KWin and plasma-workspace use the stock install paths, like the Arch
+# packages, so the helpers, plugins and data they look up by compiled-in
+# path are the installed stock ones (/usr/lib/plasma-setup-xwayland,
+# kwin_killer_helper, ...). kscreenlocker keeps the build's own prefix:
+# its compiled-in greeter fallback (F6) then points at the staged greeter.
+STOCK_PATHS=(-DCMAKE_INSTALL_PREFIX=/usr -DKDE_INSTALL_LIBEXECDIR=lib)
+# Build-tree RUNPATHs relative to the program, so a staged binary never searches
+# the build directory it came from (F3).
+RELATIVE_RPATH=-DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
+
+step_build() {
+    local run=$1 started
+    started=$(now)
+    setup_ccache "$run"
+    cmake_build "$run" kscreenlocker -DCMAKE_INSTALL_PREFIX="$final_prefix" -DBUILD_TESTING=OFF &&
+        compile "$run" kscreenlocker &&
+        DESTDIR=$run/dest cmake --install "$run/build/kscreenlocker" >>"$run/logs/build-kscreenlocker.log" 2>&1 ||
+        fail "build failed: kscreenlocker (log $run/logs/build-kscreenlocker.log)"
+    cmake_build "$run" plasma-workspace "${STOCK_PATHS[@]}" "$RELATIVE_RPATH" -DBUILD_TESTING=ON &&
+        compile "$run" plasma-workspace --target "${TARGETS_plasma_workspace[@]}" ||
+        fail "build failed: plasma-workspace (log $run/logs/build-plasma-workspace.log)"
+    cmake_build "$run" kwin "${STOCK_PATHS[@]}" "$RELATIVE_RPATH" -DBUILD_TESTING=ON -DVulkan_INCLUDE_DIR="$work/deps/vulkan-headers/include" &&
+        compile "$run" kwin --target "${TARGETS_kwin[@]}" ||
+        fail "build failed: kwin (log $run/logs/build-kwin.log)"
+    event "build $run_id: built in $(($(now) - started)) s"
+}
+
+# Where the build will live once staged; kscreenlocker's compiled-in greeter
+# fallback then points at the staged greeter.
+locker_lib() { echo "$1/dest$final_prefix/lib"; }
+
+# The patched wallpaper QML goes where the build's plasmashell looks for it
+# (../share next to its directory), so the tests run it the same way a login does.
+step_wallpaper_data() {
+    local run=$1 pkgdir=$run/build/plasma-workspace/share/plasma/wallpapers/org.kde.image
+    mkdir -p "$pkgdir"
+    cp -a /usr/share/plasma/wallpapers/org.kde.image/. "$pkgdir/"
+    cp "$run/src/plasma-workspace/wallpapers/image/imagepackage/contents/ui/"{main,ImageStackView}.qml "$pkgdir/contents/ui/"
+}
+
+# Short on purpose: the tests create Wayland and KIO sockets below TMPDIR, and
+# a Unix socket path is limited to 107 bytes. Run and cache directories are
+# too long. Only the tests' throwaway session lives here, never state.
+test_tmp() { echo "${XDG_RUNTIME_DIR:-/run/user/$UID}/ph-t"; }
+
+check_test_tmp() {
+    local longest
+    longest=$(test_tmp)/tmp.XXXXXXXXXX/managed-denied/runtime/plasmashellXXXXXX.99.kioworker.socket
+    ((${#longest} <= 107)) ||
+        fail "test directory $(test_tmp) is too long for a Wayland socket (${#longest} > 107 bytes)"
+}
+
+# Runs one test variant; prints "<result> <detail>".
+run_variant() {
+    local run=$1 name=$2 mode=$3
+    shift 3
+    local log=$run/logs/test-$name.log rc=0 got
+    local kwin_bin=$run/build/kwin/bin plasmashell=$run/build/plasma-workspace/bin/plasmashell
+    local -a envs=(
+        "XDG_DATA_DIRS=/usr/local/share:/usr/share"
+        "LD_LIBRARY_PATH=$(locker_lib "$run")"
+        KSCREENLOCKER_EXPERIMENTAL_WALLPAPER_UNDERLAY=1
+        "TMPDIR=$(test_tmp)"
+        "$@"
+    )
+    mkdir -p "$(test_tmp)"
+    case $mode in
+    private | protocol)
+        env -u WAYLAND_DISPLAY -u DISPLAY -u KWIN_LOGIN_VM_WALLPAPER "${envs[@]}" \
+            timeout "$TEST_TIMEOUT" bash "$run/test-integration.sh" "$kwin_bin" "$plasmashell" >"$log" 2>&1 || rc=$?
+        ;;
+    imagefrontend)
+        # The theme-change case needs a session bus (a service has none; its
+        # own also keeps the test off the desktop's) and a fresh HOME: settings
+        # left by an earlier run make it fail.
+        local home
+        home=$(mktemp -d "$run/test-home.XXXXXX") || { echo "fail cannot create a test home in $run"; return 0; }
+        env -u WAYLAND_DISPLAY -u DISPLAY "${envs[@]}" "HOME=$home" QT_QPA_PLATFORM=offscreen \
+            timeout "$TEST_TIMEOUT" dbus-run-session -- "$run/build/plasma-workspace/bin/testimagefrontend" \
+            >"$log" 2>&1 || rc=$?
+        ;;
+    esac
+    case $mode in
+    private)
+        got=$(grep -c "^Totals: $PRIVATE_PER_SCENARIO passed, 0 failed" "$log" || true)
+        if ((rc == 0 && got == ${#PRIVATE_SCENARIOS[@]})); then
+            echo "pass $got/${#PRIVATE_SCENARIOS[@]} scenarios"
+        else
+            echo "fail exit $rc, $got/${#PRIVATE_SCENARIOS[@]} scenarios passed$(failed_scenarios "$log")"
+        fi
+        ;;
+    protocol)
+        if ((rc == 0)) && grep -q "^Totals: $PROTOCOL_PASSED passed, 0 failed" "$log"; then
+            echo "pass $PROTOCOL_PASSED passed"
+        else
+            echo "fail exit $rc, $(grep -m1 '^Totals:' "$log" || echo 'no totals')"
+        fi
+        ;;
+    imagefrontend)
+        if ((rc == 0)) && grep -q "^Totals: $IMAGEFRONTEND_PASSED passed, 0 failed" "$log"; then
+            echo "pass $IMAGEFRONTEND_PASSED passed"
+        else
+            echo "fail exit $rc, $(grep -m1 '^Totals:' "$log" || echo 'no totals')"
+        fi
+        ;;
+    esac
+}
+
+# Waits until the 1-minute load average is below QUIET_LOAD, at most
+# QUIET_WAIT seconds. Prints the load it started with.
+wait_quiet() {
+    local start load
+    start=$(now)
+    while :; do
+        read -r load _ </proc/loadavg
+        awk -v l="$load" -v q="$QUIET_LOAD" 'BEGIN {exit !(l < q)}' && break
+        (($(now) - start >= QUIET_WAIT)) && break
+        sleep 15
+    done
+    echo "load $load after $(($(now) - start)) s"
+}
+
+failed_scenarios() {
+    local s list=
+    s=$(awk '/^Private wallpaper scenario:/ {sc=$4} /^Totals:/ && $4 != "0" {print sc}' "$1" | tr '\n' ' ')
+    [[ -n $s ]] && list="; failing: ${s% }"
+    echo "$list"
+}
+
+step_tests() {
+    local run=$1 lock_key=lock result name wallpaper failed=0
+    git -C "${STACK_REPO[$lock_key]}" show "${STACK_PIN[$lock_key]}:prototype/test-integration.sh" >"$run/test-integration.sh" ||
+        fail "test runner not found at ${STACK_PIN[$lock_key]}"
+    echo "runner lock:prototype/test-integration.sh sha256 $(sha256sum <"$run/test-integration.sh" | cut -c1-64)" >>"$run/INPUTS"
+    if [[ -n ${PRIVATE_SCENARIOS[*]} ]]; then
+        # The runner hard-codes its scenario list; a different list means the
+        # expectations need a review.
+        local listed
+        listed=$(sed -n 's/^ *for scenario in \(.*\); do$/\1/p' "$run/test-integration.sh")
+        [[ $listed == "${PRIVATE_SCENARIOS[*]}" ]] ||
+            fail "test runner scenarios changed ('$listed'); review config/tests.conf"
+    fi
+    check_test_tmp
+    : >"$run/TESTS"
+    event "tests: waiting for a quiet machine: $(wait_quiet)"
+    for name in private-colour private-image protocol imagefrontend; do
+        gate_variant "$run" "$name" || failed=1
+    done
+    wallpaper=$(startup_wallpaper_source)
+    if [[ -n $wallpaper ]]; then
+        for name in private-colour-startup-wallpaper private-image-startup-wallpaper; do
+            if [[ $STARTUP_WALLPAPER_GATING == 1 ]]; then
+                gate_variant "$run" "$name" "$wallpaper" || failed=1
+            else
+                result=$(startup_or_gating_variant "$run" "$name" "$wallpaper")
+                echo "reported $name $result log logs/test-$name.log" >>"$run/TESTS"
+            fi
+        done
+    elif [[ $STARTUP_WALLPAPER_GATING == 1 ]]; then
+        fail "startup-wallpaper tests are gating but no startup wallpaper is available"
+    fi
+    if ((failed)); then
+        fail "tests failed: $(awk '$1 == "gating" && $3 == "fail" {printf "%s; ", $2}' "$run/TESTS")see $state/logs/$run_id/"
+    fi
+}
+
+# Runs a gating variant, retrying once on a quiet machine. Records the
+# result in TESTS and returns non-zero if it did not pass.
+gate_variant() {
+    local run=$1 name=$2 result
+    result=$(startup_or_gating_variant "$@")
+    if [[ $result != pass* ]]; then
+        echo "first $name $result log logs/test-$name.first.log" >>"$run/TESTS"
+        event "tests: $name failed ($result); retrying once when quiet: $(wait_quiet)"
+        mv "$run/logs/test-$name.log" "$run/logs/test-$name.first.log"
+        result=$(startup_or_gating_variant "$@")
+    fi
+    echo "gating $name $result log logs/test-$name.log" >>"$run/TESTS"
+    [[ $result == pass* ]]
+}
+
+# $3 is the startup wallpaper, used only by the *-startup-wallpaper names.
+startup_or_gating_variant() {
+    local envs=(LOCK_TEST_PRIVATE=1)
+    case $2 in
+    private-image*) envs+=("LOCK_TEST_WALLPAPER_IMAGE=$TEST_IMAGE") ;;
+    esac
+    case $2 in
+    *-startup-wallpaper) envs+=("KWIN_LOGIN_VM_WALLPAPER=$3") ;;
+    esac
+    case $2 in
+    private-*) run_variant "$1" "$2" private "${envs[@]}" ;;
+    protocol) run_variant "$1" "$2" protocol ;;
+    imagefrontend) run_variant "$1" "$2" imagefrontend ;;
+    esac
+}
+
+startup_wallpaper_source() {
+    local cur
+    if cur=$(current_build) && [[ -r $cur/wallpaper.jpg ]]; then
+        echo "$cur/wallpaper.jpg"
+    elif [[ -r $WALLPAPER_SEED ]]; then
+        echo "$WALLPAPER_SEED"
+    fi
+}
+
+# Copies exactly the tested files into builds/<id>.tmp, checks them under the
+# guard's environment, writes the metadata, then renames to builds/<id>.
+step_stage() {
+    local run=$1 tmp=$opt/builds/$run_id.tmp final=$opt/builds/$run_id
+    local kb=$run/build/kwin/bin pb=$run/build/plasma-workspace/bin ll wallpaper problems f
+    ll=$(locker_lib "$run")
+    make_writable_and_remove "$tmp"
+    mkdir -p "$tmp/bin" "$tmp/lib/libexec" "$tmp/share"
+    cp -L "$kb/kwin_wayland" "$kb/kwin_wayland_wrapper" "$pb/plasmashell" "$tmp/bin/"
+    cp -L "$kb/libkwin.so.6" "$pb/libkworkspace6.so.6" "$ll/libKScreenLocker.so.6" "$tmp/lib/"
+    cp -L "$ll/libexec/kscreenlocker_greet" "$ll/libexec/kscreenlocker_worker" "$tmp/lib/libexec/"
+    for f in "$kb/kwin_wayland:bin/kwin_wayland" "$kb/kwin_wayland_wrapper:bin/kwin_wayland_wrapper" \
+        "$pb/plasmashell:bin/plasmashell" "$kb/libkwin.so.6:lib/libkwin.so.6" \
+        "$pb/libkworkspace6.so.6:lib/libkworkspace6.so.6" "$ll/libKScreenLocker.so.6:lib/libKScreenLocker.so.6" \
+        "$ll/libexec/kscreenlocker_greet:lib/libexec/kscreenlocker_greet" \
+        "$ll/libexec/kscreenlocker_worker:lib/libexec/kscreenlocker_worker"; do
+        cmp -s "${f%%:*}" "$tmp/${f#*:}" || fail "staged ${f#*:} differs from the tested file"
+    done
+    cp -a "$run/build/plasma-workspace/share/plasma" "$tmp/share/"
+    [[ -r $tmp/share/plasma/wallpapers/org.kde.image/contents/ui/main.qml ]] ||
+        fail "staged build lacks the patched wallpaper QML"
+    echo rpath >"$tmp/LAYOUT"
+    wallpaper=$(startup_wallpaper_source)
+    if [[ -n $wallpaper ]]; then
+        cp "$wallpaper" "$tmp/wallpaper.jpg"
+        cp "$config_dir/session.env" "$tmp/ENV"
+    else
+        grep -v 'KWIN_LOGIN_VM_WALLPAPER=' "$config_dir/session.env" >"$tmp/ENV"
+    fi
+    write_inventory "$tmp" 2>>"$run/logs/stage.log" ||
+        fail "inventory failed (log $run/logs/stage.log)"
+    problems=$(linkage_problems "$tmp")
+    if [[ -n $problems ]]; then
+        echo "$problems" >>"$run/logs/stage.log"
+        fail "staged build has linkage problems: $(head -n 1 <<<"$problems")"
+    fi
+    problems=$(missing_compiled_paths "$tmp" "$final")
+    if [[ -n $problems ]]; then
+        echo "$problems" >>"$run/logs/stage.log"
+        fail "staged build has missing compiled-in paths: $(head -n 1 <<<"$problems")"
+    fi
+    problems=$(foreign_runpaths "$tmp" "$final")
+    if [[ -n $problems ]]; then
+        echo "$problems" >>"$run/logs/stage.log"
+        fail "staged build searches libraries outside itself: $(head -n 1 <<<"$problems")"
+    fi
+    for f in kwin_wayland plasmashell; do
+        env -u WAYLAND_DISPLAY -u DISPLAY QT_QPA_PLATFORM=offscreen \
+            timeout 30 "$tmp/bin/$f" --version >>"$run/logs/stage.log" 2>&1 ||
+            fail "staged $f --version failed (log $run/logs/stage.log)"
+    done
+    {
+        echo "id $run_id"
+        echo "tool $(repo_version)"
+        echo "built $(date -Is)"
+        cat "$run/INPUTS"
+    } >"$tmp/INPUTS"
+    cp "$run/TESTS" "$tmp/TESTS"
+    desired_key "$tmp/STAMP" >"$tmp/KEY"
+    config_hash >"$tmp/CONFIG"
+    (cd "$tmp" && find . -type f ! -name MANIFEST -print0 | sort -z | xargs -0 sha256sum >MANIFEST)
+    chmod -R a-w "$tmp"
+    make_writable_and_remove "$final"
+    mv -T "$tmp" "$final"
+}
+
+# RUNPATH/RPATH entries of staged ELF files that point anywhere but the system,
+# the file's own directory or the final build directory. An empty entry means the
+# current directory.
+foreign_runpaths() {
+    local build=$1 final=$2 f entry paths
+    local -a entries
+    while IFS= read -r -d '' f; do
+        [[ $(head -c 4 "$f" | od -An -c | tr -d ' ') == 177ELF ]] || continue
+        paths=$(readelf -d "$f" | sed -n 's/.*(R\(UN\)\?PATH).*\[\(.*\)\]$/\2/p' | paste -sd:)
+        [[ -n $paths ]] || continue
+        [[ :$paths: == *::* ]] && echo "${f#"$build"/}: empty RUNPATH entry (current directory) in '$paths'"
+        IFS=: read -ra entries <<<"$paths"
+        for entry in "${entries[@]}"; do
+            case $entry in
+            '' | /usr/* | '$ORIGIN' | '$ORIGIN'/* | "$final"/*) ;;
+            *) echo "${f#"$build"/}: RUNPATH $entry" ;;
+            esac
+        done
+    done < <(find "$build/bin" "$build/lib" -type f -print0)
+}
+
+switch_to() {
+    local id=$1 old
+    if old=$(current_build) && [[ ${old##*/} != "$id" ]]; then
+        ln -sfn "builds/${old##*/}" "$opt/.previous.new"
+        mv -T "$opt/.previous.new" "$opt/previous"
+    fi
+    ln -sfn "builds/$id" "$opt/.current.new"
+    mv -T "$opt/.current.new" "$opt/current"
+}
+
+builds_in_use() {
+    local f
+    for f in /proc/[0-9]*/maps; do
+        grep -oF "$opt/builds/" "$f" >/dev/null 2>&1 || continue
+        grep -oE "$opt/builds/[^/]+" "$f" 2>/dev/null | sed 's|.*/||'
+    done | sort -u
+}
+
+gc() {
+    local keep=() b id cur prev used
+    cur=$(current_build) && keep+=("${cur##*/}")
+    prev=$(previous_build) && keep+=("${prev##*/}")
+    used=$(builds_in_use || true)
+    for b in "$opt"/builds/*; do
+        [[ -e $b ]] || continue
+        id=${b##*/}
+        [[ " ${keep[*]} " == *" $id "* ]] && continue
+        grep -qxF "$id" <<<"$used" && continue
+        make_writable_and_remove "$b"
+        event "gc: removed build $id"
+    done
+    # Keep the newest run tree (incremental debugging); logs live in state.
+    local runs=()
+    mapfile -t runs < <(ls -1dt "$work"/runs/*/ 2>/dev/null | tail -n +2)
+    for b in "${runs[@]}"; do
+        make_writable_and_remove "$b"
+    done
+}
+
+run_pipeline() {
+    local run step kv qv
+    kv=$(upstream_version kwin || echo none)
+    qv=$(upstream_version qt6-base || echo none)
+    run_id=$(date +%Y%m%dT%H%M%S)-plasma$kv-qt$qv-${run_key:0:8}
+    run=$work/runs/$run_id
+    final_prefix=$opt/builds/$run_id
+    fail_reason= fail_kind=failed
+    mkdir -p "$run/logs" "$state/logs"
+    ln -sfn "$run/logs" "$state/logs/$run_id"
+    : >"$run/INPUTS"
+    say "maint: building $run_id"
+    run_dir=$run
+    local rc
+    for step in sources deps build wallpaper_data tests stage; do
+        event "maint: step $step"
+        set +e
+        (
+            set -e
+            "step_$step" "$run"
+        ) 2>>"$run/logs/step-$step.log"
+        rc=$?
+        set -e
+        if ((rc != 0)); then
+            fail_reason=$(cat "$run/FAIL.reason" 2>/dev/null || echo "step $step failed unexpectedly (log $state/logs/$run_id/step-$step.log)")
+            fail_kind=$(cat "$run/FAIL.kind" 2>/dev/null || echo failed)
+            finish_failure "$run"
+            return 1
+        fi
+    done
+    # An update during the run makes the result stale (D: re-check).
+    local diff
+    if ! diff=$(stamp_diff "$opt/builds/$run_id") || [[ $(desired_key) != "$run_key" ]]; then
+        make_writable_and_remove "$opt/builds/$run_id"
+        say "maint: packages changed during the build ($diff); result discarded, will retry"
+        return 2
+    fi
+    switch_to "$run_id"
+    persist_logs "$run"
+    rm -f "$state/failed/$run_key"
+    release_hold
+    clear_state update
+    clear_state failure
+    notify_state installed "$run_id" "Tested build $run_id installed. It takes effect at your next login. Tests: $(awk '{printf "%s %s; ", $2, $3}' "$opt/builds/$run_id/TESTS")"
+    say "maint: installed $run_id"
+    gc
+}
+
+persist_logs() {
+    local run=$1
+    rm -f "$state/logs/$run_id"
+    mkdir -p "$state/logs/$run_id"
+    cp -a "$run/logs/." "$state/logs/$run_id/" 2>/dev/null || true
+    if [[ -r $run/TESTS ]]; then
+        cp "$run/TESTS" "$state/logs/$run_id/TESTS"
+    fi
+}
+
+finish_failure() {
+    local run=$1
+    persist_logs "$run"
+    make_writable_and_remove "$opt/builds/$run_id.tmp"
+    say "maint: $run_id failed: $fail_reason"
+    if [[ $fail_kind == retry ]]; then
+        notify_state failure "retry:$fail_reason" "Rebuild postponed: $fail_reason. Will retry."
+        return
+    fi
+    mkdir -p "$state/failed"
+    printf '%s\n%s\n' "$fail_reason" "$run_id" >"$state/failed/$run_key"
+    if [[ $fail_kind == rebase ]]; then
+        notify_state failure "$run_key" "Plasma update needs a patch rebase: $fail_reason. The session stays on the previous build if still valid, otherwise stock." critical
+    else
+        notify_state failure "$run_key" "Rebuild not installed: $fail_reason. Logs: $state/logs/$run_id/" critical
+    fi
+}
+
+# ---------------------------------------------------------------- greeter (§3)
+
+greeter_check() {
+    [[ -d $holder ]] || return 0
+    local line stale=() missing=() hash path bad=() unreadable=()
+    if [[ -r $holder/PACKAGES ]]; then
+        while IFS= read -r line || [[ -n $line ]]; do
+            [[ -z $line || $line == \#* ]] && continue
+            [[ -d $pacman_local/$line ]] || stale+=("$line -> $(pkg_version "$(stamp_name "$line")" || echo removed)")
+        done <"$holder/PACKAGES"
+        if ((${#stale[@]})); then
+            notify_state greeter-stale "${stale[*]}" "Login screen holder is stale (${stale[*]}). The login screen uses stock until a rebuilt bundle is installed (root step, plasma-logout-handoff)."
+        else
+            clear_state greeter-stale
+        fi
+    fi
+    # Holder v7 (F8) pins the packages whose private code its copies use and
+    # checks at start that they load; both are verified here.
+    if [[ -r $holder/greeter-start ]]; then
+        if grep -q 'ldd -r' "$holder/greeter-start"; then
+            clear_state greeter-old
+        else
+            notify_state greeter-old v6 "The installed login screen holder does not check that its copies load (older than v7), so some library updates would not switch the login screen to stock. Install a current bundle (root step, plasma-logout-handoff)." low
+        fi
+        local broken
+        broken=$(greeter_load_problems)
+        if [[ -n $broken ]]; then
+            notify_state greeter-load "${broken//$'\n'/; }" "A login screen copy no longer loads (${broken%%$'\n'*}). The login screen should fall back to stock; a rebuilt bundle is needed (plasma-logout-handoff)."
+        else
+            clear_state greeter-load
+        fi
+    fi
+    clear_state greeter-f8
+    if [[ -r $holder/MANIFEST ]]; then
+        while read -r hash path; do
+            [[ -n $path ]] || continue
+            if [[ $path == /usr/local/bin/startplasma-login-wayland && ! -x $stock_prefix/usr/bin/startplasma-login-wayland ]]; then
+                missing+=("/usr/bin/startplasma-login-wayland")
+            fi
+            if [[ ! -r $stock_prefix$path ]]; then
+                unreadable+=("$path")
+                continue
+            fi
+            [[ $(sha256sum <"$stock_prefix$path" | cut -c1-64) == "$hash" ]] || bad+=("$path")
+        done <"$holder/MANIFEST"
+        if ((${#missing[@]})); then
+            notify_state greeter-starter "${missing[*]}" "The login screen starter execs ${missing[*]}, which is missing or not executable; the login screen may not start. Tell plasma-logout-handoff." critical
+        else
+            clear_state greeter-starter
+        fi
+        if ((${#bad[@]})); then
+            notify_state greeter-manifest "${bad[*]}" "Login screen holder files changed outside install.sh: ${bad[*]}"
+        else
+            clear_state greeter-manifest
+        fi
+        ((${#unreadable[@]})) && event "greeter: not readable without root (not checked): ${unreadable[*]}"
+    fi
+    return 0
+}
+
+greeter_load_problems() {
+    local f
+    for f in "$holder"/greeter/*; do
+        [[ -f $f && $(head -c 4 "$f" | od -An -c | tr -d ' ') == 177ELF ]] || continue
+        LD_LIBRARY_PATH=$holder/greeter ldd -r "$f" 2>&1 |
+            grep -E 'not found|undefined symbol' | sed "s|^|${f##*/}: |" || true
+    done
+}
+
+# ---------------------------------------------------------------- commands
+
+cmd_maint() {
+    local force=0 dry=0 cur diff stamp_ok=1
+    while (($#)); do
+        case $1 in
+        --force) force=1 ;;
+        --dry-run) dry=1 ;;
+        *) echo "unknown option $1" >&2; return 2 ;;
+        esac
+        shift
+    done
+    # Builds must yield to the session. Per-process niceness is not enough on
+    # CachyOS: ananicy-cpp renices every bash process to -4 and compilers
+    # inherit it. A cgroup with CPUWeight=idle is not overridden. The service
+    # unit sets it; a manual run re-executes itself in a transient scope.
+    if [[ ${PH_NO_NICE:-0} != 1 && ${PH_SCOPED:-0} != 1 ]] &&
+        ! grep -q 'plasma-handoff-maint\.service' /proc/self/cgroup 2>/dev/null; then
+        local args=()
+        ((force)) && args+=(--force)
+        ((dry)) && args+=(--dry-run)
+        PH_SCOPED=1 exec systemd-run --user --scope --quiet --collect \
+            -p CPUWeight=idle -p IOWeight=1 -p MemoryHigh=16G \
+            nice -n 19 ionice -c 3 "$0" maint "${args[@]}"
+    fi
+    mkdir -p "$state" "$opt/builds"
+    exec 9>"$state/maint.lock"
+    flock -n 9 || { echo "another maint run is active"; return 0; }
+    wait_pacman_idle || { say "maint: package manager busy; will retry later"; return 0; }
+
+    greeter_check
+
+    if cur=$(current_build); then
+        if ! diff=$(stamp_diff "$cur"); then
+            stamp_ok=0
+            notify_state update "$diff" "Package update detected ($(tr '\n' ';' <<<"$diff" | sed 's/;$//')). The next login uses stock Plasma until a tested rebuild is installed."
+        fi
+        check_linkage "$cur"
+    fi
+    run_key=$(desired_key)
+    if [[ -n ${cur:-} && $stamp_ok == 1 && $(cat "$cur/KEY" 2>/dev/null) == "$run_key" ]] && ((!force)); then
+        clear_state update
+        echo "up to date: ${cur##*/}"
+        return 0
+    fi
+    if [[ -r $state/failed/$run_key ]] && ((!force)); then
+        echo "inputs unchanged since a failed run: $(head -n 1 "$state/failed/$run_key")"
+        return 0
+    fi
+    local held
+    if ((!force)) && held=$(held_build); then
+        echo "inputs held since the rollback from $held; not rebuilding until they change (maint --force overrides)"
+        return 0
+    fi
+    if ((dry)); then
+        if [[ -z ${cur:-} ]]; then
+            echo "would build: no current build; inputs ${run_key:0:8}"
+        elif ((stamp_ok)); then
+            echo "would build: inputs changed since ${cur##*/}; inputs ${run_key:0:8}"
+        else
+            echo "would build: packages changed since ${cur##*/}; inputs ${run_key:0:8}"
+        fi
+        return 0
+    fi
+    if ! on_ac; then
+        notify_state ac waiting "Rebuild waiting for AC power. The session stays on its current choice; retry every 30 minutes."
+        say "maint: on battery; rebuild deferred"
+        return 0
+    fi
+    clear_state ac
+    run_pipeline
+}
+
+check_linkage() {
+    local b=$1 id=${1##*/} problems
+    problems=$(linkage_problems "$b")
+    if [[ -n $problems ]]; then
+        mkdir -p "$state/unusable"
+        if [[ ! -e $state/unusable/$id ]]; then
+            echo "$problems" >"$state/unusable/$id"
+            say "maint: build $id unusable: $(head -n 1 <<<"$problems")"
+        fi
+        notify_state "unusable-$id" "$problems" "Build $id no longer links against the installed libraries ($(head -n 1 <<<"$problems")). The next login uses stock." critical
+    elif [[ -e $state/unusable/$id ]]; then
+        rm -f "$state/unusable/$id"
+        clear_state "unusable-$id"
+        say "maint: build $id links again; unusable mark removed"
+    fi
+}
+
+guard_says() {
+    PH_GUARD_DRY_RUN=1 PH_TEST="${PH_TEST:-0}" PH_OPT="$opt" PH_STATE="$state" PH_CONFIG="$config" \
+        PH_PACMAN_LOCAL="$pacman_local" PH_PACMAN_LOCK="$pacman_lock" PH_UNIT_DIR="${PH_UNIT_DIR:-/usr/lib/systemd/user}" \
+        PH_RUNTIME="$runtime" PH_SYSTEMCTL="$systemctl_cmd" sh "$guard" "$1" 2>/dev/null || echo "guard error"
+}
+
+cmd_status() {
+    local cur prev diff role f
+    echo "current:  $( (current_build || echo none) | sed 's|.*/||')"
+    echo "previous: $( (previous_build || echo none) | sed 's|.*/||')"
+    if [[ -r $config/plasma-handoff.conf ]]; then
+        echo "settings ($config/plasma-handoff.conf):"
+        grep -vE '^(#|$)' "$config/plasma-handoff.conf" | sed 's/^/  /' || true
+    else
+        echo "settings: defaults (lock=on, startup_wallpaper=on)"
+    fi
+    for role in kwin plasmashell; do
+        echo "next login, $role: $(guard_says "$role")"
+    done
+    if cur=$(current_build); then
+        if diff=$(stamp_diff "$cur"); then
+            echo "packages: match the current build's STAMP ($(grep -c . "$cur/STAMP") gated)"
+        else
+            echo "packages changed since the current build:"
+            sed 's/^/  /' <<<"$diff"
+        fi
+        [[ -e $state/unusable/${cur##*/} ]] && echo "unusable: $(head -n 1 "$state/unusable/${cur##*/}")"
+        echo "tests of current build:"
+        sed 's/^/  /' "$cur/TESTS" 2>/dev/null || true
+    fi
+    local held
+    if held=$(held_build); then
+        echo "held: rollback from $held; its inputs are not rebuilt until they change (maint --force overrides)"
+    fi
+    for f in "$state"/attempts/*; do
+        [[ -e $f ]] && echo "attempts ${f##*/}: $(cat "$f")"
+    done
+    for role in kwin plasmashell; do
+        f=$runtime/decision.$role
+        [[ -r $f ]] && echo "this login, $role: $(sed -n 's/^mode=//p' "$f") ($(sed -n 's/^reason=//p' "$f"))"
+    done
+    [[ -e $config/disabled ]] && echo "kill switch: $config/disabled present"
+    if [[ -d $state/notified ]]; then
+        for f in "$state"/notified/*; do
+            [[ -e $f ]] && echo "open notice ${f##*/}: $(sed -n 2p "$f")"
+        done
+    fi
+    echo "recent events:"
+    tail -n 8 "$state/events.log" 2>/dev/null | sed 's/^/  /' || true
+}
+
+cmd_rollback() {
+    local cur prev
+    mkdir -p "$state"
+    exec 9>"$state/maint.lock"
+    flock -n 9 || { echo "a maint run is active; try again later" >&2; return 1; }
+    prev=$(previous_build) || { echo "no previous build to roll back to" >&2; return 1; }
+    cur=$(current_build) || { echo "no current build" >&2; return 1; }
+    [[ -d $prev ]] || { echo "previous build $prev is missing" >&2; return 1; }
+    ln -sfn "builds/${prev##*/}" "$opt/.current.new"
+    ln -sfn "builds/${cur##*/}" "$opt/.previous.new"
+    mv -T "$opt/.current.new" "$opt/current"
+    mv -T "$opt/.previous.new" "$opt/previous"
+    say "rollback: current ${prev##*/}, previous ${cur##*/} (takes effect at next login)"
+    # Without a hold, the next maint run would rebuild the rejected inputs and
+    # switch to them again. Builds from identical inputs need none.
+    release_hold
+    if [[ -r $cur/CONFIG ]] &&
+        ! { cmp -s "$cur/CONFIG" "$prev/CONFIG" && cmp -s "$cur/STAMP" "$prev/STAMP"; }; then
+        mkdir -p "$state/held"
+        cp "$cur/STAMP" "$cur/CONFIG" "$state/held/"
+        chmod u+w "$state/held/STAMP" "$state/held/CONFIG"
+        echo "${cur##*/}" >"$state/held/BUILD"
+        held_build >/dev/null &&
+            say "rollback: holding the inputs of ${cur##*/}; maint will not rebuild them until they change (maint --force overrides)"
+    fi
+    echo "next login, kwin: $(guard_says kwin)"
+}
+
+cmd_reset() {
+    rm -f "$state"/attempts/*
+    say "reset: crash-loop counters cleared"
+}
+
+# Packages loaded by the running session that are Qt or link a library we
+# replace; the next build gates them too (D1).
+cmd_observe() {
+    local pids=() pid unit main child lib pkg
+    for unit in plasma-kwin_wayland.service plasma-plasmashell.service; do
+        main=$("$systemctl_cmd" --user show -p MainPID --value "$unit" 2>/dev/null || echo 0)
+        [[ $main =~ ^[1-9][0-9]*$ ]] || continue
+        pids+=("$main")
+        for child in $(cat /proc/"$main"/task/*/children 2>/dev/null); do pids+=("$child"); done
+    done
+    ((${#pids[@]})) || { echo "no running Plasma session units"; return 0; }
+    mkdir -p "$state"
+    local -A found=()
+    while IFS=$'\t' read -r lib pkg; do
+        if [[ $pkg == qt6-* ]] || links_replaced "$lib"; then found[$pkg]=1; fi
+    done < <(owners $(for pid in "${pids[@]}"; do awk '$6 ~ /\.so/ {print $6}' "/proc/$pid/maps" 2>/dev/null; done | grep -v "^$opt/" | sort -u))
+    {
+        [[ -r $state/observed-gate ]] && cat "$state/observed-gate"
+        printf '%s\n' "${!found[@]}"
+    } | grep . | sort -u >"$state/observed-gate.new"
+    mv -f "$state/observed-gate.new" "$state/observed-gate"
+    echo "observed gate: $(tr '\n' ' ' <"$state/observed-gate")"
+}
+
+cmd_health() {
+    local watch=0
+    [[ ${1:-} == --watch ]] && watch=1
+    if ((watch)); then
+        sleep "${PH_HEALTH_DELAY:-60}"
+        while :; do
+            health_once || true
+            sleep "${PH_HEALTH_INTERVAL:-600}"
+        done
+    fi
+    health_once
+}
+
+health_once() {
+    local role unit f mode build reason inv pid exe child active_since problems=()
+    for role in kwin plasmashell; do
+        case $role in
+        kwin) unit=plasma-kwin_wayland.service ;;
+        plasmashell) unit=plasma-plasmashell.service ;;
+        esac
+        f=$runtime/decision.$role
+        [[ -r $f ]] || continue
+        mode=$(sed -n 's/^mode=//p' "$f") build=$(sed -n 's/^build=//p' "$f")
+        reason=$(sed -n 's/^reason=//p' "$f") inv=$(sed -n 's/^invocation=//p' "$f")
+        [[ $("$systemctl_cmd" --user show -p InvocationID --value "$unit" 2>/dev/null) == "$inv" ]] || continue
+        pid=$("$systemctl_cmd" --user show -p MainPID --value "$unit" 2>/dev/null || echo 0)
+        [[ $pid =~ ^[1-9][0-9]*$ ]] || { problems+=("$role not running"); continue; }
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+        if [[ $role == kwin ]]; then
+            for child in $(cat /proc/"$pid"/task/*/children 2>/dev/null); do
+                [[ $(readlink "/proc/$child/exe" 2>/dev/null) == */kwin_wayland* ]] && exe=$(readlink "/proc/$child/exe")
+            done
+        fi
+        if [[ $mode == patched ]]; then
+            if [[ $exe != "$build"/bin/* ]]; then
+                problems+=("$role runs $exe, expected $build/bin")
+                continue
+            fi
+            active_since=$("$systemctl_cmd" --user show -p ActiveEnterTimestampMonotonic --value "$unit" 2>/dev/null || echo 0)
+            if [[ $active_since =~ ^[0-9]+$ ]] && (($(awk '{printf "%d", $1 * 1000000}' /proc/uptime) - active_since >= 60000000)); then
+                if [[ -e $state/attempts/${build##*/}.$role ]]; then
+                    rm -f "$state/attempts/${build##*/}.$role"
+                    event "health: $role healthy on ${build##*/}; attempt counter reset"
+                fi
+            fi
+        else
+            notify_state "session-$role" "$inv" "This login started stock $role: $reason"
+        fi
+    done
+    if ((${#problems[@]})); then
+        notify_state health "${problems[*]}" "Session check: ${problems[*]}"
+    else
+        clear_state health
+    fi
+    cmd_observe >/dev/null 2>&1 || true
+}
+
+cmd_greeter() {
+    greeter_check
+    local f
+    for f in greeter-stale greeter-old greeter-load greeter-starter greeter-manifest; do
+        [[ -r $state/notified/$f ]] && echo "$f: $(sed -n 2p "$state/notified/$f")"
+    done
+    echo "greeter check done"
+}
+
+if [[ -n ${PH_HOOKS:-} ]]; then
+    # shellcheck disable=SC1090
+    source "$PH_HOOKS"
+fi
+
+case ${1:-status} in
+status) cmd_status ;;
+maint) shift; cmd_maint "$@" ;;
+rollback) cmd_rollback ;;
+reset) cmd_reset ;;
+health) shift; cmd_health "$@" ;;
+observe) cmd_observe ;;
+greeter) cmd_greeter ;;
+-h | --help | help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) echo "unknown command $1" >&2; exit 2 ;;
+esac

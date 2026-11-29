@@ -1,0 +1,187 @@
+diff --git a/shell/lockwallpaperconnection.cpp b/shell/lockwallpaperconnection.cpp
+index 9bbbf84..5409710 100644
+--- a/shell/lockwallpaperconnection.cpp
++++ b/shell/lockwallpaperconnection.cpp
+@@ -7,7 +7,9 @@
+ #include <wayland-client-protocol.h>
+
+ #include <QCoreApplication>
++#include <QGuiApplication>
+ #include <QHash>
++#include <qguiapplication_platform.h>
+ #include <QImage>
+ #include <QPointer>
+ #include <QSocketNotifier>
+@@ -36,8 +38,7 @@ public:
+         if (!display) {
+             return;
+         }
+-        registry = wl_display_get_registry(display);
+-        wl_registry_add_listener(registry, &registryListener, this);
++        listen();
+         reader = new QSocketNotifier(wl_display_get_fd(display), QSocketNotifier::Read, q);
+         writer = new QSocketNotifier(wl_display_get_fd(display), QSocketNotifier::Write, q);
+         writer->setEnabled(false);
+@@ -52,6 +53,20 @@ public:
+         flush();
+     }
+
++    Private(LockWallpaperConnection *q, wl_display *desktop)
++        : q(q)
++        , display(desktop)
++        , borrowed(true)
++    {
++        listen();
++    }
++
++    void listen()
++    {
++        registry = wl_display_get_registry(display);
++        wl_registry_add_listener(registry, &registryListener, this);
++    }
++
+     ~Private()
+     {
+         close();
+@@ -64,8 +79,10 @@ public:
+         if (!display) {
+             return;
+         }
+-        reader->setEnabled(false);
+-        writer->setEnabled(false);
++        if (!borrowed) {
++            reader->setEnabled(false);
++            writer->setEnabled(false);
++        }
+         if (producer) {
+             kwin_lock_wallpaper_v1_destroy(producer);
+         }
+@@ -73,7 +90,9 @@ public:
+             wl_shm_destroy(shm);
+         }
+         wl_registry_destroy(registry);
+-        wl_display_disconnect(display);
++        if (!borrowed) {
++            wl_display_disconnect(display);
++        }
+         display = nullptr;
+         entries.clear();
+     }
+@@ -93,6 +112,9 @@ public:
+         if (!display) {
+             return false;
+         }
++        if (borrowed) {
++            return true; // Qt owns read, dispatch and flush for this display.
++        }
+         if (wl_display_flush(display) >= 0) {
+             writer->setEnabled(false);
+             return true;
+@@ -107,6 +129,8 @@ public:
+
+     LockWallpaperConnection *q;
+     wl_display *display;
++    bool borrowed = false;
++    uint32_t producerName = 0;
+     wl_registry *registry = nullptr;
+     wl_shm *shm = nullptr;
+     kwin_lock_wallpaper_v1 *producer = nullptr;
+@@ -136,12 +160,26 @@ public:
+             auto *self = static_cast<Private *>(data);
+             if (!self->producer && qstrcmp(interface, kwin_lock_wallpaper_v1_interface.name) == 0) {
+                 self->producer = static_cast<kwin_lock_wallpaper_v1 *>(wl_registry_bind(registry, id, &kwin_lock_wallpaper_v1_interface, 1));
++                self->producerName = id;
+                 kwin_lock_wallpaper_v1_add_listener(self->producer, &producerListener, self);
++                if (self->borrowed) {
++                    ++self->q->m_epoch;
++                    Q_EMIT self->q->connectionChanged();
++                }
+             } else if (!self->shm && qstrcmp(interface, wl_shm_interface.name) == 0) {
+                 self->shm = static_cast<wl_shm *>(wl_registry_bind(registry, id, &wl_shm_interface, 1));
+             }
+         },
+-        [](void *, wl_registry *, uint32_t) {},
++        [](void *data, wl_registry *, uint32_t id) {
++            auto *self = static_cast<Private *>(data);
++            if (self->borrowed && self->producer && id == self->producerName) {
++                kwin_lock_wallpaper_v1_destroy(self->producer);
++                self->producer = nullptr;
++                self->entries.clear();
++                ++self->q->m_epoch;
++                Q_EMIT self->q->connectionChanged();
++            }
++        },
+     };
+ };
+
+@@ -195,7 +233,22 @@ void LockWallpaperConnection::setConnectionFd(int fd)
+
+ bool LockWallpaperConnection::hasConnection() const
+ {
+-    return d && d->display;
++    return d && d->display && (!d->borrowed || d->producer);
++}
++
++void LockWallpaperConnection::useTestDesktopConnection()
++{
++    const auto *native = qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>();
++    if (native && native->display() && !d) {
++        d = std::make_unique<Private>(this, native->display());
++    }
++}
++
++void LockWallpaperConnection::releaseTestDesktopConnection()
++{
++    if (d && d->borrowed) {
++        d.reset();
++    }
+ }
+
+ void LockWallpaperConnection::receiveTestConnection(int socket)
+diff --git a/shell/lockwallpaperconnection.h b/shell/lockwallpaperconnection.h
+index d53538f..5459042 100644
+--- a/shell/lockwallpaperconnection.h
++++ b/shell/lockwallpaperconnection.h
+@@ -33,6 +33,8 @@ public:
+
+     void setConnectionFd(int fd);
+     void receiveTestConnection(int socket);
++    void useTestDesktopConnection();
++    void releaseTestDesktopConnection();
+     bool hasConnection() const;
+     std::optional<Output> output(const QString &name) const;
+     void invalidate(const Output &output);
+diff --git a/shell/main.cpp b/shell/main.cpp
+index e5ac5fd..7d249db 100644
+--- a/shell/main.cpp
++++ b/shell/main.cpp
+@@ -27,6 +27,7 @@
+ #include <QProcess>
+ #include <QQmlDebuggingEnabler>
+ #include <QQuickWindow>
++#include <QScopeGuard>
+ #include <QSurfaceFormat>
+
+ #include <KAboutData>
+@@ -108,12 +109,20 @@ int main(int argc, char *argv[])
+     const int testGrantSocket = LockWallpaperConnection::takeInheritedFd("PLASMA_TEST_LOCK_WALLPAPER_GRANT_SOCKET");
+     QApplication app(argc, argv);
+     LockWallpaperConnection::initialize(wallpaperFd);
++    const bool testDesktopConnection = qEnvironmentVariableIntValue("PLASMA_TEST_LOCK_WALLPAPER_DESKTOP_CONNECTION") == 1;
++    const auto releaseDesktopConnection = qScopeGuard([] {
++        LockWallpaperConnection::instance()->releaseTestDesktopConnection();
++    });
+     if (testGrantSocket >= 0) {
+         LockWallpaperConnection::instance()->receiveTestConnection(testGrantSocket);
++    } else if (testDesktopConnection) {
++        LockWallpaperConnection::instance()->useTestDesktopConnection();
+     }
+
+     qunsetenv("QT_WAYLAND_DISABLE_FIXED_POSITIONS");
+-    qputenv("QT_WAYLAND_RECONNECT", "1");
++    if (!testDesktopConnection) {
++        qputenv("QT_WAYLAND_RECONNECT", "1");
++    }
+
+     // Quit on SIGTERM to properly save state. See systemd.kill(5).
+     // https://bugs.kde.org/show_bug.cgi?id=470604

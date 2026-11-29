@@ -1,0 +1,18 @@
+# Rebuilds, tests and installs the patched Plasma build after package
+# updates (plasma-handoff-maintenance). Never changes running processes; a
+# new build takes effect at the next login.
+[Unit]
+Description=Rebuild and test the patched Plasma build after package updates
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/lib/plasma-handoff/plasma-handoff maint
+# ananicy-cpp renices bash to -4 and compilers inherit it, so the cgroup
+# weight is what keeps builds from competing with the session.
+CPUWeight=idle
+IOWeight=1
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+MemoryHigh=16G
+TimeoutStartSec=4h

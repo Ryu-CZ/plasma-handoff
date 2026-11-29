@@ -1,0 +1,903 @@
+diff --git a/autotests/integration/CMakeLists.txt b/autotests/integration/CMakeLists.txt
+index d15678f..d3613e3 100644
+--- a/autotests/integration/CMakeLists.txt
++++ b/autotests/integration/CMakeLists.txt
+@@ -14,6 +14,7 @@ qt6_generate_wayland_protocol_client_sources(KWinIntegrationTestFramework
+     FILES
+         ${Wayland_DATADIR}/wayland.xml
+ 
++        ${CMAKE_SOURCE_DIR}/src/wayland/protocols/kwin-lock-wallpaper-v1.xml
+         ${CMAKE_SOURCE_DIR}/src/wayland/protocols/wlr-layer-shell-unstable-v1.xml
+         ${WaylandProtocols_DATADIR}/stable/presentation-time/presentation-time.xml
+         ${WaylandProtocols_DATADIR}/stable/tablet/tablet-v2.xml
+diff --git a/autotests/integration/lockscreen.cpp b/autotests/integration/lockscreen.cpp
+index c81028f..e083f77 100644
+--- a/autotests/integration/lockscreen.cpp
++++ b/autotests/integration/lockscreen.cpp
+@@ -7,6 +7,7 @@
+     SPDX-License-Identifier: GPL-2.0-or-later
+ */
+ #include "kwin_wayland_test.h"
++#include "lockwallpaperfixture.h"
+ 
+ #include "backends/virtual/virtual_egl_backend.h"
+ #include "compositor.h"
+@@ -14,6 +15,7 @@
+ #include "core/outputbackend.h"
+ #include "core/renderbackend.h"
+ #include "core/renderloop.h"
++#include "core/renderloop_p.h"
+ #include "cursor.h"
+ #include "effect/effecthandler.h"
+ #include "pointer_input.h"
+@@ -64,6 +66,7 @@ private Q_SLOTS:
+     void testStackingOrder();
+     void testWallpaperHandoff();
+     void testWallpaperInvalidatedOnResize();
++    void testPrivateWallpaperProducer();
+     void testPointer();
+     void testPointerButton();
+     void testPointerAxis();
+@@ -275,6 +278,43 @@ static QColor outputPixel(LogicalOutput *output)
+     return image.isNull() ? QColor() : image.pixelColor(10, 10);
+ }
+ 
++// A frame rendered before lock can finish presenting after the lock state
++// changes. Drain it before locking so the first sample is newly rendered.
++class PresentationDrain
++{
++public:
++    explicit PresentationDrain(const QList<LogicalOutput *> &outputs)
++    {
++        for (auto *output : outputs) {
++            auto *loop = output->backendOutput()->renderLoop();
++            loop->inhibit();
++            m_loops.append(loop);
++        }
++    }
++
++    ~PresentationDrain()
++    {
++        resume();
++    }
++
++    bool drained() const
++    {
++        return std::ranges::all_of(m_loops, [](RenderLoop *loop) {
++            return RenderLoopPrivate::get(loop)->pendingFrameCount == 0;
++        });
++    }
++
++    void resume()
++    {
++        for (auto *loop : std::exchange(m_loops, {})) {
++            loop->uninhibit();
++        }
++    }
++
++private:
++    QList<RenderLoop *> m_loops;
++};
++
+ void LockScreenTest::testWallpaperHandoff()
+ {
+     effects->unloadAllEffects();
+@@ -360,7 +400,10 @@ void LockScreenTest::testWallpaperHandoff()
+         disconnect(second);
+     });
+ 
++    PresentationDrain drain(outputs);
++    QTRY_VERIFY(drain.drained());
+     LOCK;
++    drain.resume();
+     QTRY_COMPARE(presented[0].value(0), wallpaper);
+     QTRY_COMPARE(presented[1].value(0), QColor(Qt::black));
+ 
+@@ -496,6 +539,246 @@ void LockScreenTest::testWallpaperInvalidatedOnResize()
+     UNLOCK;
+ }
+ 
++void LockScreenTest::testPrivateWallpaperProducer()
++{
++    auto *scene = effects->scene();
++    auto *server = waylandServer();
++    auto *display = server->display();
++    const int fd = server->createLockWallpaperConnection(scene);
++    QVERIFY(fd >= 0);
++    auto *connection = wl_display_connect_to_fd(fd);
++    QVERIFY(connection);
++    LockWallpaperFixture producer(connection);
++    auto *dispatch = display->findChild<QSocketNotifier *>();
++    QVERIFY(dispatch);
++    const auto flush = connect(qGuiApp->eventDispatcher(), &QAbstractEventDispatcher::awake, display, &Display::flush);
++    const auto restore = qScopeGuard([&] {
++        dispatch->setEnabled(true);
++        disconnect(flush);
++        if (server->isScreenLocked()) {
++            unlock();
++        }
++    });
++
++    QVERIFY(producer.sync());
++    QVERIFY(producer.sync());
++    QCOMPARE(producer.outputs.size(), 2);
++    QVERIFY(producer.global && producer.producer && producer.shm);
++    QCOMPARE(server->createLockWallpaperConnection(scene), -1);
++    const QByteArray socketName = server->socketName().toUtf8();
++    auto *publicConnection = wl_display_connect(socketName.constData());
++    QVERIFY(publicConnection);
++    {
++        LockWallpaperFixture publicClient(publicConnection);
++        QVERIFY(publicClient.sync());
++        QCOMPARE(publicClient.global, 0u);
++        auto *guess = wl_registry_bind(publicClient.registry, producer.global, &kwin_lock_wallpaper_v1_interface, 1);
++        const auto destroyGuess = qScopeGuard([guess] { wl_proxy_destroy(static_cast<wl_proxy *>(guess)); });
++        QVERIFY(wl_display_flush(publicConnection) >= 0);
++        QTRY_VERIFY(!publicClient.dispatchClient());
++        QCOMPARE(wl_display_get_error(publicConnection), EPROTO);
++    }
++
++    const auto resumeGreeter = [&] {
++        QSignalSpy added(workspace(), &Workspace::windowAdded);
++        dispatch->setEnabled(true);
++        return added.wait() && added.first().first().value<Window *>()->isLockScreen();
++    };
++    const auto outputs = workspace()->outputs();
++    auto *first = outputs[0];
++    auto *second = outputs[1];
++    const auto a = producer.outputs.value(first->name());
++    const auto b = producer.outputs.value(second->name());
++    const QColor red(170, 50, 30);
++    const QColor green(40, 140, 80);
++    const QColor black(Qt::black);
++    const QSize resized(1024, 768);
++    auto *backend = first->backendOutput();
++    auto *outputBackend = kwinApp()->outputBackend();
++    BackendOutput *hotplug = nullptr;
++    const auto removeHotplug = [&] {
++        if (hotplug) {
++            outputBackend->removeVirtualOutput(std::exchange(hotplug, nullptr));
++        }
++    };
++    const auto restoreOutputs = qScopeGuard([&] {
++        removeHotplug();
++        if (first->pixelSize() != a.size) {
++            backend->resize(a.size);
++        }
++    });
++    auto desktop = showWindow();
++    QVERIFY(desktop.window);
++    desktop.window->move(first->geometry().topLeft());
++    QTRY_COMPARE(outputPixel(first), QColor(Qt::blue));
++
++    {
++        using Buffer = LockWallpaperFixture::Buffer;
++        Buffer left, right, wrongSize, wrongFormat, truncated;
++        QVERIFY(left.create(producer.shm, a.size, red, WL_SHM_FORMAT_XRGB8888));
++        QVERIFY(right.create(producer.shm, b.size, green, WL_SHM_FORMAT_XRGB8888));
++        QVERIFY(wrongSize.create(producer.shm, QSize(8, 8), Qt::yellow, WL_SHM_FORMAT_XRGB8888));
++        QVERIFY(wrongFormat.create(producer.shm, a.size, Qt::yellow, WL_SHM_FORMAT_ARGB8888));
++        QVERIFY(truncated.create(producer.shm, a.size, Qt::yellow, WL_SHM_FORMAT_XRGB8888));
++        QVERIFY(producer.sync());
++        QVERIFY(truncated.file.resize(0));
++        producer.submit(a, 0, left);
++        producer.submit(b, 0, right);
++        producer.submit(a, 0, wrongSize);
++        producer.submit(a, 0, wrongFormat);
++        producer.submit(a, 0, truncated);
++        QVERIFY(producer.sync());
++        QCOMPARE(left.releases, 1);
++        QCOMPARE(right.releases, 1);
++        QCOMPARE(wrongSize.releases, 1);
++        QCOMPARE(wrongFormat.releases, 1);
++        QCOMPARE(truncated.releases, 1);
++        left.fill(Qt::yellow);
++        right.fill(Qt::yellow);
++
++        {
++            std::optional<QColor> firstLocked[2];
++            const auto watch = [&](int index, LogicalOutput *output) {
++                return connect(output->backendOutput()->renderLoop(), &RenderLoop::framePresented, this, [&, index, output] {
++                    if (server->isScreenLocked() && !firstLocked[index]) {
++                        firstLocked[index] = outputPixel(output);
++                    }
++                });
++            };
++            const auto watchFirst = watch(0, first);
++            const auto watchSecond = watch(1, second);
++            const auto stopWatching = qScopeGuard([&] {
++                disconnect(watchFirst);
++                disconnect(watchSecond);
++            });
++            PresentationDrain drain(outputs);
++            QTRY_VERIFY(drain.drained());
++            dispatch->setEnabled(false);
++            LOCK;
++            drain.resume();
++            QTRY_VERIFY(firstLocked[0] && firstLocked[1]);
++            QCOMPARE(*firstLocked[0], red);
++            QCOMPARE(*firstLocked[1], green);
++        }
++        QVERIFY(resumeGreeter());
++        UNLOCK;
++
++        // Revoke A while unlocked, then deliver the late result for A.
++        producer.invalidate(a, 1);
++        QVERIFY(producer.sync());
++        producer.submit(a, 0, left);
++        QVERIFY(producer.sync());
++        QCOMPARE(left.releases, 2);
++        dispatch->setEnabled(false);
++        LOCK;
++        QTRY_COMPARE(outputPixel(first), black);
++        QTRY_COMPARE(outputPixel(second), green);
++        QVERIFY(resumeGreeter());
++        UNLOCK;
++
++        producer.submit(a, 1, left);
++        QVERIFY(producer.sync());
++        QCOMPARE(left.releases, 3);
++        dispatch->setEnabled(false);
++        LOCK;
++        QTRY_COMPARE(outputPixel(first), QColor(Qt::yellow));
++        QTRY_COMPARE(outputPixel(second), green);
++
++        // Revoke B during lock, before the real greeter can cover the result.
++        producer.invalidate(a, 2);
++        producer.submit(b, 0, right);
++        QVERIFY(wl_display_flush(connection) >= 0);
++        display->dispatchEvents();
++        QTRY_COMPARE(outputPixel(first), black);
++        QTRY_COMPARE(outputPixel(second), green);
++        QVERIFY(resumeGreeter());
++        UNLOCK;
++        QVERIFY(producer.sync());
++        QCOMPARE(right.releases, 2);
++
++        producer.submit(a, 2, left);
++        QVERIFY(producer.sync());
++        QCOMPARE(left.releases, 4);
++        const QString connector = QStringLiteral("PrivateWallpaper-hotplug");
++        const QString hotplugName = QStringLiteral("Virtual-") + connector;
++        const auto addHotplug = [&] {
++            hotplug = outputBackend->createVirtualOutput(connector, connector, resized, 1);
++            return hotplug && producer.sync() && producer.outputs.contains(hotplugName);
++        };
++        QVERIFY(addHotplug());
++        const auto removed = producer.outputs.value(hotplugName);
++        removeHotplug();
++        QVERIFY(producer.sync());
++        QVERIFY(!producer.outputs.contains(hotplugName));
++        QVERIFY(addHotplug());
++        QVERIFY(producer.outputs.value(hotplugName).token != removed.token);
++        const auto logicalHotplug = [&] {
++            for (auto *output : workspace()->outputs()) {
++                if (output->backendOutput() == hotplug) {
++                    return output;
++                }
++            }
++            return static_cast<LogicalOutput *>(nullptr);
++        };
++        QVERIFY(logicalHotplug());
++
++        dispatch->setEnabled(false);
++        LOCK;
++        QTRY_COMPARE(outputPixel(first), QColor(Qt::yellow));
++        QTRY_COMPARE(outputPixel(second), green);
++        QTRY_COMPARE(outputPixel(logicalHotplug()), black);
++        backend->resize(resized);
++        QTRY_COMPARE(outputPixel(first), black);
++        QTRY_COMPARE(outputPixel(second), green);
++        QVERIFY(resumeGreeter());
++        UNLOCK;
++        QVERIFY(producer.sync());
++        const auto fresh = producer.outputs.value(first->name());
++        QCOMPARE(fresh.token, a.token);
++        QVERIFY(fresh.generation > a.generation);
++        QCOMPARE(fresh.size, resized);
++        QCOMPARE(producer.outputs.value(second->name()).generation, b.generation);
++
++        Buffer updated, obsolete;
++        QVERIFY(updated.create(producer.shm, resized, red, WL_SHM_FORMAT_XRGB8888));
++        QVERIFY(obsolete.create(producer.shm, resized, Qt::yellow, WL_SHM_FORMAT_XRGB8888));
++        // Match the new slot's size and revision so only the old
++        // generation (or retired token below) can cause rejection.
++        producer.submit(a, 0, obsolete);
++        QVERIFY(producer.sync());
++        QCOMPARE(obsolete.releases, 1);
++        producer.submit(removed, 0, obsolete);
++        QVERIFY(producer.sync());
++        QCOMPARE(obsolete.releases, 2);
++        dispatch->setEnabled(false);
++        LOCK;
++        QSignalSpy hotplugFrame(hotplug->renderLoop(), &RenderLoop::framePresented);
++        scene->addRepaintFull();
++        QTRY_VERIFY(!hotplugFrame.isEmpty());
++        QTRY_COMPARE(outputPixel(second), green);
++        QTRY_COMPARE(outputPixel(first), black);
++        QTRY_COMPARE(outputPixel(logicalHotplug()), black);
++        QVERIFY(resumeGreeter());
++        UNLOCK;
++
++        producer.submit(fresh, 0, updated);
++        QVERIFY(producer.sync());
++        QCOMPARE(updated.releases, 1);
++    }
++
++    dispatch->setEnabled(false);
++    LOCK;
++    QTRY_COMPARE(outputPixel(first), red);
++    QTRY_COMPARE(outputPixel(second), green);
++    producer.disconnect();
++    display->dispatchEvents();
++    QTRY_COMPARE(outputPixel(first), black);
++    QTRY_COMPARE(outputPixel(second), black);
++    QVERIFY(server->isScreenLocked());
++    QVERIFY(resumeGreeter());
++    UNLOCK;
++}
++
+ void LockScreenTest::testPointer()
+ {
+     std::unique_ptr<KWayland::Client::Pointer> pointer(m_seat->createPointer());
+diff --git a/autotests/integration/lockwallpaperfixture.h b/autotests/integration/lockwallpaperfixture.h
+new file mode 100644
+index 0000000..921ffdb
+--- /dev/null
++++ b/autotests/integration/lockwallpaperfixture.h
+@@ -0,0 +1,152 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include "wayland-kwin-lock-wallpaper-v1-client-protocol.h"
++
++#include <QColor>
++#include <QHash>
++#include <QSize>
++#include <QTemporaryFile>
++#include <QTest>
++
++#include <poll.h>
++
++class LockWallpaperFixture
++{
++public:
++    struct Output {
++        uint32_t token = 0;
++        uint32_t generation = 0;
++        QSize size;
++    };
++
++    explicit LockWallpaperFixture(wl_display *display)
++        : display(display)
++    {
++        registry = wl_display_get_registry(display);
++        wl_registry_add_listener(registry, &registryListener, this);
++    }
++
++    ~LockWallpaperFixture()
++    {
++        disconnect();
++    }
++
++    void disconnect()
++    {
++        if (display) {
++            if (producer) {
++                kwin_lock_wallpaper_v1_destroy(producer);
++            }
++            if (shm) {
++                wl_shm_destroy(shm);
++            }
++            wl_registry_destroy(registry);
++            wl_display_disconnect(std::exchange(display, nullptr));
++        }
++    }
++
++    bool dispatchClient()
++    {
++        pollfd fd{wl_display_get_fd(display), POLLIN, 0};
++        return poll(&fd, 1, 0) <= 0 || wl_display_dispatch(display) >= 0;
++    }
++
++    bool sync()
++    {
++        bool done = false;
++        auto *callback = wl_display_sync(display);
++        static const wl_callback_listener listener{
++            [](void *data, wl_callback *, uint32_t) {
++                *static_cast<bool *>(data) = true;
++            },
++        };
++        wl_callback_add_listener(callback, &listener, &done);
++        const bool ok = wl_display_flush(display) >= 0
++            && QTest::qWaitFor([&] { return dispatchClient() && done; });
++        wl_callback_destroy(callback);
++        return ok;
++    }
++
++    struct Buffer {
++        QTemporaryFile file;
++        uchar *data = nullptr;
++        wl_buffer *buffer = nullptr;
++        int pixels = 0;
++        int releases = 0;
++
++        ~Buffer()
++        {
++            if (buffer) {
++                wl_buffer_destroy(buffer);
++            }
++        }
++
++        bool create(wl_shm *shm, const QSize &size, QColor color, uint32_t format)
++        {
++            pixels = size.width() * size.height();
++            const int bytes = pixels * 4;
++            if (!file.open() || !file.resize(bytes) || !(data = file.map(0, bytes))) {
++                return false;
++            }
++            fill(color);
++            auto *pool = wl_shm_create_pool(shm, file.handle(), bytes);
++            buffer = wl_shm_pool_create_buffer(pool, 0, size.width(), size.height(), size.width() * 4, format);
++            wl_shm_pool_destroy(pool);
++            static const wl_buffer_listener listener{
++                [](void *data, wl_buffer *) {
++                    ++static_cast<Buffer *>(data)->releases;
++                },
++            };
++            wl_buffer_add_listener(buffer, &listener, this);
++            return true;
++        }
++
++        void fill(QColor color)
++        {
++            std::fill_n(reinterpret_cast<QRgb *>(data), pixels, color.rgb());
++        }
++    };
++
++    void submit(const Output &output, uint32_t revision, Buffer &buffer)
++    {
++        kwin_lock_wallpaper_v1_submit(producer, output.token, output.generation, revision, buffer.buffer);
++    }
++
++    void invalidate(const Output &output, uint32_t revision)
++    {
++        kwin_lock_wallpaper_v1_invalidate(producer, output.token, output.generation, revision);
++    }
++
++    wl_display *display;
++    wl_registry *registry;
++    wl_shm *shm = nullptr;
++    kwin_lock_wallpaper_v1 *producer = nullptr;
++    uint32_t global = 0;
++    QHash<QString, Output> outputs;
++
++private:
++    static constexpr kwin_lock_wallpaper_v1_listener producerListener{
++        [](void *data, kwin_lock_wallpaper_v1 *, uint32_t token, uint32_t generation, int width, int height, const char *name) {
++            static_cast<LockWallpaperFixture *>(data)->outputs.insert(QString::fromUtf8(name), Output{token, generation, QSize(width, height)});
++        },
++        [](void *data, kwin_lock_wallpaper_v1 *, uint32_t token) {
++            static_cast<LockWallpaperFixture *>(data)->outputs.removeIf([=](auto it) { return it.value().token == token; });
++        },
++    };
++    static constexpr wl_registry_listener registryListener{
++        [](void *data, wl_registry *registry, uint32_t name, const char *interface, uint32_t) {
++            auto *self = static_cast<LockWallpaperFixture *>(data);
++            if (qstrcmp(interface, kwin_lock_wallpaper_v1_interface.name) == 0) {
++                self->global = name;
++                self->producer = static_cast<kwin_lock_wallpaper_v1 *>(wl_registry_bind(registry, name, &kwin_lock_wallpaper_v1_interface, 1));
++                kwin_lock_wallpaper_v1_add_listener(self->producer, &producerListener, self);
++            } else if (qstrcmp(interface, wl_shm_interface.name) == 0) {
++                self->shm = static_cast<wl_shm *>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
++            }
++        },
++        [](void *, wl_registry *, uint32_t) {},
++    };
++};
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index e9f7683..19c176c 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -237,6 +237,7 @@ target_sources(kwin PRIVATE
+     vulkan/vulkan_queue.cpp
+     vulkan/vulkan_render_time_query.cpp
+     vulkan/vulkan_texture.cpp
++    lockwallpaperproducer.cpp
+     wayland_server.cpp
+     waylandshellintegration.cpp
+     waylandwindow.cpp
+diff --git a/src/lockwallpaperproducer.cpp b/src/lockwallpaperproducer.cpp
+new file mode 100644
+index 0000000..1445f1d
+--- /dev/null
++++ b/src/lockwallpaperproducer.cpp
+@@ -0,0 +1,179 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "lockwallpaperproducer.h"
++
++#include "core/graphicsbuffer.h"
++#include "scene/workspacescene.h"
++#include "wayland/clientconnection.h"
++#include "wayland/display.h"
++#include "wayland_server.h"
++#include "workspace.h"
++
++#include <drm_fourcc.h>
++#include <unistd.h>
++
++namespace KWin
++{
++
++LockWallpaperProducer::LockWallpaperProducer(Display *display, WorkspaceScene *scene)
++    : QtWaylandServer::kwin_lock_wallpaper_v1(*display, 1)
++    , m_scene(scene)
++{
++    connect(workspace(), &Workspace::outputsChanged, this, &LockWallpaperProducer::refreshOutputs);
++    connect(workspace(), &Workspace::outputRemoved, this, &LockWallpaperProducer::removeOutput);
++}
++
++bool LockWallpaperProducer::isOwner(const ClientConnection *client) const
++{
++    return client && client == m_owner;
++}
++
++bool LockWallpaperProducer::hasOwner() const
++{
++    return m_owner;
++}
++
++void LockWallpaperProducer::setOwner(ClientConnection *client)
++{
++    Q_ASSERT(!m_owner);
++    m_owner = client;
++    m_nextToken = 0;
++    refreshOutputs();
++    connect(client, &ClientConnection::aboutToBeDestroyed, this, [this] {
++        m_owner = nullptr;
++        m_resource = nullptr;
++        if (m_scene) {
++            for (const auto &[token, state] : m_outputs) {
++                m_scene->setLockWallpaper(state.output, {});
++            }
++        }
++        m_outputs.clear();
++    });
++}
++
++void LockWallpaperProducer::kwin_lock_wallpaper_v1_bind_resource(Resource *resource)
++{
++    if (!isOwner(ClientConnection::get(resource->client())) || m_resource) {
++        wl_resource_post_error(resource->handle, 0, "unavailable wallpaper producer");
++        return;
++    }
++    m_resource = resource;
++    for (const auto &[token, state] : m_outputs) {
++        announce(token, state);
++    }
++}
++
++void LockWallpaperProducer::kwin_lock_wallpaper_v1_destroy_resource(Resource *resource)
++{
++    if (m_resource == resource) {
++        m_resource = nullptr;
++    }
++}
++
++void LockWallpaperProducer::announce(uint32_t token, const OutputState &state)
++{
++    if (m_resource) {
++        send_output(m_resource->handle, token, state.generation, state.size.width(), state.size.height(), state.output->name());
++    }
++}
++
++void LockWallpaperProducer::removeOutput(LogicalOutput *output)
++{
++    const auto it = std::ranges::find(m_outputs, output, [](const auto &entry) { return entry.second.output; });
++    if (it != m_outputs.end()) {
++        if (m_resource) {
++            send_removed(m_resource->handle, it->first);
++        }
++        m_outputs.erase(it);
++    }
++}
++
++void LockWallpaperProducer::refreshOutputs()
++{
++    if (!m_owner || !m_scene) {
++        return;
++    }
++    for (auto *output : workspace()->outputs()) {
++        if (output->isPlaceholder()) {
++            continue;
++        }
++        OutputState current{output, output->backendOutput(), output->geometry(), output->pixelSize(), output->scale(), output->transform()};
++        const auto it = std::ranges::find(m_outputs, output, [](const auto &entry) { return entry.second.output; });
++        if (it == m_outputs.end()) {
++            const uint32_t token = ++m_nextToken;
++            m_outputs.emplace(token, current);
++            announce(token, current);
++        } else {
++            auto &[token, state] = *it;
++            if (state.backend != current.backend || state.geometry != current.geometry || state.size != current.size
++                || state.scale != current.scale || state.transform != current.transform) {
++                m_scene->setLockWallpaper(output, {});
++                current.generation = state.generation + 1;
++                state = current;
++                announce(token, state);
++            }
++        }
++    }
++}
++
++LockWallpaperProducer::OutputState *LockWallpaperProducer::findOutput(Resource *resource, uint32_t token, uint32_t generation)
++{
++    if (!m_scene || resource != m_resource || !isOwner(ClientConnection::get(resource->client()))) {
++        return nullptr;
++    }
++    auto it = m_outputs.find(token);
++    return it != m_outputs.end() && it->second.generation == generation ? &it->second : nullptr;
++}
++
++void LockWallpaperProducer::kwin_lock_wallpaper_v1_invalidate(Resource *resource, uint32_t token, uint32_t generation, uint32_t revision)
++{
++    auto *state = findOutput(resource, token, generation);
++    if (state && revision > state->revision) {
++        state->revision = revision;
++        m_scene->setLockWallpaper(state->output, {});
++    }
++}
++
++void LockWallpaperProducer::kwin_lock_wallpaper_v1_submit(Resource *resource, uint32_t token, uint32_t generation, uint32_t revision, wl_resource *bufferResource)
++{
++    if (resource != m_resource || !isOwner(ClientConnection::get(resource->client()))) {
++        return;
++    }
++    auto *buffer = Display::bufferForResource(bufferResource);
++    if (!buffer) {
++        return;
++    }
++    const GraphicsBufferRef ref(buffer);
++    const auto *shm = buffer->shmAttributes();
++    const auto *state = findOutput(resource, token, generation);
++    if (!state || revision != state->revision || waylandServer()->isScreenLocked()
++        || !shm || shm->format != DRM_FORMAT_XRGB8888 || shm->size != state->size) {
++        return;
++    }
++
++    const int width = state->size.width();
++    const int height = state->size.height();
++    if (width <= 0 || width > 8192 || height <= 0 || height > 8192
++        || qint64(width) * height * 4 > 40 * 1024 * 1024 || shm->stride < width * 4) {
++        return;
++    }
++    QImage image(width, height, QImage::Format_RGB32);
++    if (image.isNull()) {
++        return;
++    }
++    // Read the SHM fd directly so a truncated file rejects the submission
++    // instead of publishing a partially zero-filled mapping.
++    for (int y = 0; y < height; ++y) {
++        auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
++        const size_t bytes = width * sizeof(QRgb);
++        if (pread(shm->fd.get(), line, bytes, shm->offset + off_t(y) * shm->stride) != ssize_t(bytes)) {
++            return;
++        }
++        for (int x = 0; x < width; ++x) {
++            line[x] |= 0xff000000;
++        }
++    }
++    m_scene->setLockWallpaper(state->output, image);
++}
++}
+diff --git a/src/lockwallpaperproducer.h b/src/lockwallpaperproducer.h
+new file mode 100644
+index 0000000..3138540
+--- /dev/null
++++ b/src/lockwallpaperproducer.h
+@@ -0,0 +1,54 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include "core/output.h"
++#include "qwayland-server-kwin-lock-wallpaper-v1.h"
++
++#include <QPointer>
++
++#include <unordered_map>
++
++namespace KWin
++{
++class ClientConnection;
++class Display;
++class WorkspaceScene;
++
++class LockWallpaperProducer final : public QObject, public QtWaylandServer::kwin_lock_wallpaper_v1
++{
++public:
++    LockWallpaperProducer(Display *display, WorkspaceScene *scene);
++    bool isOwner(const ClientConnection *client) const;
++    bool hasOwner() const;
++    void setOwner(ClientConnection *client);
++
++private:
++    void kwin_lock_wallpaper_v1_bind_resource(Resource *resource) override;
++    void kwin_lock_wallpaper_v1_destroy_resource(Resource *resource) override;
++    void kwin_lock_wallpaper_v1_submit(Resource *resource, uint32_t token, uint32_t generation, uint32_t revision, wl_resource *buffer) override;
++    void kwin_lock_wallpaper_v1_invalidate(Resource *resource, uint32_t token, uint32_t generation, uint32_t revision) override;
++
++    struct OutputState {
++        LogicalOutput *output;
++        BackendOutput *backend;
++        RectF geometry;
++        QSize size;
++        double scale;
++        OutputTransform transform;
++        uint32_t generation = 1;
++        uint32_t revision = 0;
++    };
++    void refreshOutputs();
++    void removeOutput(LogicalOutput *output);
++    void announce(uint32_t token, const OutputState &state);
++    OutputState *findOutput(Resource *resource, uint32_t token, uint32_t generation);
++
++    QPointer<WorkspaceScene> m_scene;
++    QPointer<ClientConnection> m_owner;
++    Resource *m_resource = nullptr;
++    uint32_t m_nextToken = 0;
++    std::unordered_map<uint32_t, OutputState> m_outputs;
++};
++}
+diff --git a/src/wayland/CMakeLists.txt b/src/wayland/CMakeLists.txt
+index 0ca08c3..c22a01d 100644
+--- a/src/wayland/CMakeLists.txt
++++ b/src/wayland/CMakeLists.txt
+@@ -11,6 +11,7 @@ ecm_add_qtwayland_server_protocol_kde(WaylandProtocols_xml
+     PRIVATE_CODE
+     FILES
+         ${Wayland_DATADIR}/wayland.xml
++        ${CMAKE_CURRENT_SOURCE_DIR}/protocols/kwin-lock-wallpaper-v1.xml
+ 
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/appmenu.xml
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/dpms.xml
+diff --git a/src/wayland/protocols/kwin-lock-wallpaper-v1.xml b/src/wayland/protocols/kwin-lock-wallpaper-v1.xml
+new file mode 100644
+index 0000000..0ae7882
+--- /dev/null
++++ b/src/wayland/protocols/kwin-lock-wallpaper-v1.xml
+@@ -0,0 +1,36 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="kwin_lock_wallpaper_v1">
++  <copyright>SPDX-License-Identifier: MIT</copyright>
++  <interface name="kwin_lock_wallpaper_v1" version="1">
++    <description summary="private wallpaper-only producer">
++      Available only on the compositor-selected producer connection.
++      Output identifiers are scoped to this connection. A new generation
++      resets the wallpaper revision to zero and starts with no pixels.
++      A submitted buffer must be an opaque XRGB8888 SHM buffer of the
++      announced size. Each submission must wait for wl_buffer.release
++      before reusing its storage. Submissions during lock are ignored;
++      invalidations remain effective.
++    </description>
++    <request name="submit">
++      <arg name="token" type="uint"/>
++      <arg name="generation" type="uint"/>
++      <arg name="revision" type="uint"/>
++      <arg name="buffer" type="object" interface="wl_buffer"/>
++    </request>
++    <request name="invalidate">
++      <arg name="token" type="uint"/>
++      <arg name="generation" type="uint"/>
++      <arg name="revision" type="uint" summary="strictly newer wallpaper revision"/>
++    </request>
++    <event name="output">
++      <arg name="token" type="uint"/>
++      <arg name="generation" type="uint"/>
++      <arg name="width" type="int"/>
++      <arg name="height" type="int"/>
++      <arg name="name" type="string" summary="diagnostic output name"/>
++    </event>
++    <event name="removed">
++      <arg name="token" type="uint"/>
++    </event>
++  </interface>
++</protocol>
+diff --git a/src/wayland_server.cpp b/src/wayland_server.cpp
+index 0d84b0f..ad0c6fa 100644
+--- a/src/wayland_server.cpp
++++ b/src/wayland_server.cpp
+@@ -22,7 +22,9 @@
+ #include "inputpanelv1integration.h"
+ #include "layershellv1integration.h"
+ #include "layershellv1window.h"
++#include "lockwallpaperproducer.h"
+ #include "main.h"
++#include "scene/workspacescene.h"
+ #include "options.h"
+ #include "utils/envvar.h"
+ #include "utils/kernel.h"
+@@ -147,6 +149,9 @@ public:
+ 
+     bool allowInterface(ClientConnection *client, const QByteArray &interfaceName) override
+     {
++        if (interfaceName == "kwin_lock_wallpaper_v1") {
++            return waylandServer()->isLockWallpaperProducer(client);
++        }
+         if (client != waylandServer()->xWaylandConnection() && xwaylandInterfaces.contains(interfaceName)) {
+             return false;
+         }
+@@ -187,6 +192,7 @@ WaylandServer::WaylandServer(QObject *parent)
+ 
+ WaylandServer::~WaylandServer()
+ {
++    m_lockWallpaperProducer.reset();
+     // Delete the outputs while m_display is still alive.
+     qDeleteAll(m_waylandOutputs);
+     m_waylandOutputs.clear();
+@@ -669,6 +675,29 @@ WaylandServer::SocketPairConnection WaylandServer::createConnection()
+     return ret;
+ }
+ 
++bool WaylandServer::isLockWallpaperProducer(const ClientConnection *client) const
++{
++    return m_lockWallpaperProducer && m_lockWallpaperProducer->isOwner(client);
++}
++
++int WaylandServer::createLockWallpaperConnection(WorkspaceScene *scene)
++{
++    // No production launcher is wired yet. Keep the two experimental sources exclusive.
++    if (!scene || !qEnvironmentVariableIsEmpty("KWIN_EXPERIMENTAL_LOCK_WALLPAPER_SHELL")
++        || (m_lockWallpaperProducer && m_lockWallpaperProducer->hasOwner())) {
++        return -1;
++    }
++    const auto socket = createConnection();
++    if (!socket.connection) {
++        return -1;
++    }
++    if (!m_lockWallpaperProducer) {
++        m_lockWallpaperProducer = std::make_unique<LockWallpaperProducer>(m_display, scene);
++    }
++    m_lockWallpaperProducer->setOwner(socket.connection);
++    return socket.fd;
++}
++
+ int WaylandServer::createScreenLockerConnection()
+ {
+     const auto socket = createConnection();
+diff --git a/src/wayland_server.h b/src/wayland_server.h
+index d99dac4..137be51 100644
+--- a/src/wayland_server.h
++++ b/src/wayland_server.h
+@@ -19,6 +19,8 @@ namespace KWin
+ 
+ class AppMenuManagerInterface;
+ class ClientConnection;
++class LockWallpaperProducer;
++class WorkspaceScene;
+ class CompositorInterface;
+ class Display;
+ class DataDeviceInterface;
+@@ -210,6 +212,8 @@ public:
+      * Creates a Wayland connection using a socket pair.
+      */
+     SocketPairConnection createConnection();
++    int createLockWallpaperConnection(WorkspaceScene *scene);
++    bool isLockWallpaperProducer(const ClientConnection *client) const;
+ 
+     /**
+      * Returns the first socket name that can be used to connect to this server.
+@@ -270,6 +274,7 @@ private:
+     InputMethodV1Interface *m_inputMethod = nullptr;
+     QPointer<ClientConnection> m_inputMethodServerConnection;
+     QPointer<ClientConnection> m_screenLockerClientConnection;
++    std::unique_ptr<LockWallpaperProducer> m_lockWallpaperProducer;
+     XdgForeignV2Interface *m_XdgForeign = nullptr;
+     XdgActivationV1Integration *m_xdgActivationIntegration = nullptr;
+ #if KWIN_BUILD_X11

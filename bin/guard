@@ -1,0 +1,280 @@
+#!/bin/sh
+# plasma-handoff guard: decide at login whether to start the patched or the
+# stock Plasma program. Called from the unit drop-ins as
+#   guard kwin --xwayland
+#   guard plasmashell --no-respawn
+# Anything unexpected starts the stock program with the environment unchanged.
+# See DESIGN.md section 1. POSIX sh; no tools beyond coreutils and systemctl.
+#
+# PH_GUARD_DRY_RUN=1 prints "stock: <reason>" or "patched: <build>" instead
+# of starting anything, and changes no state (used by `plasma-handoff status`).
+
+role=${1:-}
+[ $# -gt 0 ] && shift
+
+case $role in
+kwin)
+    unit=plasma-kwin_wayland.service
+    stock_prog=/usr/bin/kwin_wayland_wrapper
+    patched_prog=kwin_wayland_wrapper
+    ;;
+plasmashell)
+    unit=plasma-plasmashell.service
+    stock_prog=/usr/bin/plasmashell
+    patched_prog=plasmashell
+    ;;
+*)
+    echo "plasma-handoff guard: unknown role '$role'" >&2
+    exit 2
+    ;;
+esac
+
+# Paths can be redirected for the self-tests only.
+if [ "${PH_TEST:-0}" = 1 ]; then
+    opt=${PH_OPT:?}
+    state=${PH_STATE:?}
+    config=${PH_CONFIG:?}
+    pacman_local=${PH_PACMAN_LOCAL:?}
+    pacman_lock=${PH_PACMAN_LOCK:?}
+    unit_dir=${PH_UNIT_DIR:?}
+    runtime=${PH_RUNTIME:?}
+    systemctl=${PH_SYSTEMCTL:-systemctl}
+    stock_prog=${PH_STOCK_PREFIX:-}$stock_prog
+else
+    opt=$HOME/.local/opt/plasma-handoff
+    state=${XDG_STATE_HOME:-$HOME/.local/state}/plasma-handoff
+    config=${XDG_CONFIG_HOME:-$HOME/.config}/plasma-handoff
+    pacman_local=/var/lib/pacman/local
+    pacman_lock=/var/lib/pacman/db.lck
+    unit_dir=/usr/lib/systemd/user
+    runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/plasma-handoff
+    systemctl=systemctl
+fi
+
+log() {
+    echo "plasma-handoff guard[$role]: $*" >&2
+}
+
+# Write the decision for the health check and for the plasmashell guard.
+# Failure to record is not fatal for the stock branch.
+record() {
+    # $1 mode, $2 build path, $3 reason
+    mkdir -p "$runtime" 2>/dev/null || return 1
+    tmp=$runtime/.decision.$role.$$
+    {
+        echo "invocation=${INVOCATION_ID:-}"
+        echo "mode=$1"
+        echo "build=$2"
+        echo "reason=$3"
+        echo "time=$(date +%s 2>/dev/null)"
+    } >"$tmp" 2>/dev/null && mv -f "$tmp" "$runtime/decision.$role" 2>/dev/null
+}
+
+# Start the stock program. The command line comes from the packaged unit so
+# that a changed stock command is honoured; if it cannot be read safely, the
+# known stock program is started with the drop-in's own arguments.
+# Usage: stock "<reason>" "$@"
+stock() {
+    if [ "${PH_GUARD_DRY_RUN:-0}" = 1 ]; then
+        echo "stock: $1"
+        exit 0
+    fi
+    log "stock: $1"
+    record stock "" "$1"
+    shift
+    cmd=
+    if [ -r "$unit_dir/$unit" ]; then
+        while IFS= read -r line; do
+            case $line in
+            ExecStart=*) cmd=${line#ExecStart=} ;;
+            esac
+        done <"$unit_dir/$unit"
+    fi
+    case $cmd in
+    *[\"\'\$%\\\;\`\*\?\[]* | '') cmd= ;;
+    /*) ;;
+    *) cmd= ;;
+    esac
+    if [ -n "$cmd" ]; then
+        if [ -x "${cmd%%[ 	]*}" ]; then
+            set -f
+            # Word splitting is intended; the case above rejected quoting,
+            # variables, specifiers and glob characters.
+            # shellcheck disable=SC2086
+            exec $cmd
+        fi
+        log "packaged ExecStart '$cmd' is not executable; using $stock_prog"
+    fi
+    exec "$stock_prog" "$@"
+}
+
+# Each check calls `stock "<reason>" "$@"` on failure.
+
+[ -e "$config/disabled" ] && stock "kill switch $config/disabled present" "$@"
+[ -e "$config/simulate-stale" ] && stock "simulated stale package ($config/simulate-stale)" "$@"
+[ -e "$pacman_lock" ] && stock "package update in progress ($pacman_lock)" "$@"
+
+# User settings, one "key=on" or "key=off" per line. A missing file or key
+# means on. A file that cannot be read in full means stock.
+lock=on startup_wallpaper=on
+conf=$config/plasma-handoff.conf
+if [ -e "$conf" ]; then
+    { [ -f "$conf" ] && [ -r "$conf" ]; } || stock "cannot read $conf" "$@"
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+        '' | '#'*) ;;
+        lock=on | lock=off) lock=${line#*=} ;;
+        startup_wallpaper=on | startup_wallpaper=off) startup_wallpaper=${line#*=} ;;
+        *) stock "unknown setting '$line' in $conf" "$@" ;;
+        esac
+    done <"$conf"
+fi
+
+# The plasmashell guard follows the kwin decision of the running kwin
+# invocation. A patched decision is only followed if that build still passes
+# the checks below; a stock decision is always followed.
+build=
+if [ "$role" = plasmashell ]; then
+    kwin_invocation=$("$systemctl" --user show -p InvocationID --value plasma-kwin_wayland.service 2>/dev/null)
+    if [ -n "$kwin_invocation" ] && [ -r "$runtime/decision.kwin" ]; then
+        k_inv= k_mode= k_build=
+        while IFS= read -r line; do
+            case $line in
+            invocation=*) k_inv=${line#invocation=} ;;
+            mode=*) k_mode=${line#mode=} ;;
+            build=*) k_build=${line#build=} ;;
+            esac
+        done <"$runtime/decision.kwin"
+        if [ "$k_inv" = "$kwin_invocation" ]; then
+            case $k_mode in
+            stock) stock "following kwin's stock decision" "$@" ;;
+            patched) build=$k_build ;;
+            esac
+        fi
+    fi
+fi
+
+if [ -z "$build" ]; then
+    [ -L "$opt/current" ] || stock "no installed build ($opt/current missing)" "$@"
+    build=$(readlink -f "$opt/current" 2>/dev/null) || stock "cannot resolve $opt/current" "$@"
+fi
+case $build in
+"$opt"/builds/*) ;;
+*) stock "build '$build' is not under $opt/builds" "$@" ;;
+esac
+id=${build##*/}
+case $id in
+'' | *.tmp | .*) stock "build id '$id' is not a finished build" "$@" ;;
+esac
+[ -d "$build" ] || stock "build $build missing" "$@"
+for f in STAMP ENV "bin/$patched_prog" lib; do
+    [ -e "$build/$f" ] || stock "build $id lacks $f" "$@"
+done
+[ -x "$build/bin/$patched_prog" ] || stock "build $id: bin/$patched_prog not executable" "$@"
+[ -e "$state/unusable/$id" ] && stock "build $id marked unusable: $(head -n 1 "$state/unusable/$id" 2>/dev/null)" "$@"
+
+# Every gated package must be installed at exactly the recorded version.
+lines=0
+while IFS= read -r pkg || [ -n "$pkg" ]; do
+    case $pkg in
+    '' | '#'*) continue ;;
+    */* | .*) stock "build $id: malformed STAMP line '$pkg'" "$@" ;;
+    esac
+    [ -d "$pacman_local/$pkg" ] || stock "package changed since build $id: $pkg is not installed" "$@"
+    lines=$((lines + 1))
+done <"$build/STAMP"
+[ "$lines" -gt 0 ] || stock "build $id: empty STAMP" "$@"
+
+# A build with "LAYOUT: rpath" finds its libraries, programs and wallpaper data
+# itself. A build without the file is older and needs the three path variables.
+layout=
+if [ -e "$build/LAYOUT" ]; then
+    read -r layout 2>/dev/null <"$build/LAYOUT"
+    [ "$layout" = rpath ] || stock "build $id: unknown layout '$layout'" "$@"
+fi
+
+# Environment for the patched branch. ENV lines are "<role|all> NAME=value";
+# "@BUILD@" in a value is replaced by the build path. The whole file is
+# validated before anything is exported, so a stock fallback never inherits
+# part of the patched environment. A variable whose setting is off is removed.
+# Usage: read_env check|apply; on a malformed line sets env_error, returns 1.
+read_env() {
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+        '' | '#'*) continue ;;
+        esac
+        which=${line%% *}
+        assign=${line#* }
+        name=${assign%%=*}
+        value=${assign#*=}
+        bad=
+        case $which in
+        all | kwin | plasmashell) ;;
+        *) bad=1 ;;
+        esac
+        case $name in
+        '' | [0-9]* | *[!A-Za-z0-9_]*) bad=1 ;;
+        esac
+        [ "$assign" = "$name" ] && bad=1
+        if [ -n "$bad" ]; then
+            env_error="malformed ENV line '$line'"
+            return 1
+        fi
+        [ "$1" = apply ] || continue
+        [ "$which" = all ] || [ "$which" = "$role" ] || continue
+        feature=on
+        case $name in
+        KWIN_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER | KSCREENLOCKER_EXPERIMENTAL_WALLPAPER_UNDERLAY | \
+            PLASMA_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER) feature=$lock ;;
+        KWIN_LOGIN_VM_WALLPAPER) feature=$startup_wallpaper ;;
+        esac
+        if [ "$feature" = off ]; then
+            unset "$name"
+            continue
+        fi
+        case $value in
+        *@BUILD@*) value=${value%%@BUILD@*}$build${value#*@BUILD@} ;;
+        esac
+        export "$name=$value"
+    done <"$build/ENV"
+}
+
+# Crash-loop guard: two patched starts of this build without a healthy
+# session recorded by the health check fall back to stock.
+attempts_file=$state/attempts/$id.$role
+attempts=0
+if [ -r "$attempts_file" ]; then
+    read -r attempts <"$attempts_file" 2>/dev/null
+    case $attempts in
+    '' | *[!0-9]*) attempts=0 ;;
+    esac
+fi
+[ "$attempts" -ge 2 ] && stock "build $id: $attempts patched starts without a healthy session" "$@"
+read_env check || stock "build $id: $env_error" "$@"
+if [ "${PH_GUARD_DRY_RUN:-0}" = 1 ]; then
+    echo "patched: $build"
+    exit 0
+fi
+mkdir -p "$state/attempts" 2>/dev/null &&
+    echo $((attempts + 1)) >"$attempts_file.tmp" 2>/dev/null &&
+    mv -f "$attempts_file.tmp" "$attempts_file" 2>/dev/null ||
+    stock "cannot write attempt counter $attempts_file" "$@"
+
+env_names=$(env | sed -n 's/^\(KWIN_TEST_[A-Za-z0-9_]*\)=.*/\1/p')
+for name in $env_names; do
+    unset "$name"
+done
+read_env apply
+
+if [ "$layout" != rpath ]; then
+    export LD_LIBRARY_PATH="$build/lib"
+    case $role in
+    kwin) export PATH="$build/bin:${PATH:-/usr/local/bin:/usr/bin}" ;;
+    plasmashell) export XDG_DATA_DIRS="$build/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" ;;
+    esac
+fi
+
+record patched "$build" "build $id, all checks passed" ||
+    log "warning: could not record decision in $runtime"
+log "patched: $build/bin/$patched_prog (build $id, attempt $((attempts + 1)))"
+exec "$build/bin/$patched_prog" "$@"

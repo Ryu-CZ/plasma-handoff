@@ -1,0 +1,43 @@
+diff --git a/greeter/greeterapp.cpp b/greeter/greeterapp.cpp
+index ec4283b..c4b6da2 100644
+--- a/greeter/greeterapp.cpp
++++ b/greeter/greeterapp.cpp
+@@ -294,7 +294,17 @@ QQuickView *UnlockApp::createViewForScreen(QScreen *screen)
+     // create the view
+     auto *view = new QQuickView(m_engine.get(), nullptr);
+ 
+-    view->setColor(Qt::black);
++    if (KWindowSystem::isPlatformWayland()
++        && qEnvironmentVariableIntValue("KSCREENLOCKER_EXPERIMENTAL_WALLPAPER_UNDERLAY") == 1) {
++        auto format = view->format();
++        format.setAlphaBufferSize(8);
++        view->setFormat(format);
++        // Keep KWin's safe background visible beneath the greeter if the
++        // wallpaper is not renderable when the view maps.
++        view->setColor(Qt::transparent);
++    } else {
++        view->setColor(Qt::black);
++    }
+     view->setScreen(screen);
+     view->setGeometry(screen->geometry());
+ 
+@@ -410,15 +420,15 @@ QQuickView *UnlockApp::createViewForScreen(QScreen *screen)
+         }
+     }
+ 
+-    // showFullScreen is implicit on X11 (through geometry and hints) and Wayland (layer-shell)
+-    view->show();
+-    view->raise();
+-
+     auto onFrameSwapped = [this, view] {
+         markViewsAsVisible(view->rootObject());
+     };
+     connect(view, &QQuickWindow::frameSwapped, view, onFrameSwapped, static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::SingleShotConnection));
+ 
++    // showFullScreen is implicit on X11 (through geometry and hints) and Wayland (layer-shell).
++    view->show();
++    view->raise();
++
+     return view;
+ }
+ 

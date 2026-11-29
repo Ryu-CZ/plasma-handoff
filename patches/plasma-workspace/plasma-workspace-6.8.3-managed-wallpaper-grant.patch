@@ -1,0 +1,929 @@
+diff --git a/shell/CMakeLists.txt b/shell/CMakeLists.txt
+index 258f437..5b0d063 100644
+--- a/shell/CMakeLists.txt
++++ b/shell/CMakeLists.txt
+@@ -107,6 +107,12 @@ qt6_generate_wayland_protocol_client_sources(plasmashell_osd
+
+ add_library(lockwallpaperconnection STATIC lockwallpaperconnection.cpp lockwallpaperconnection.h)
+ target_link_libraries(lockwallpaperconnection PUBLIC Qt::Gui PRIVATE Wayland::Client Qt::WaylandClient)
++pkg_check_modules(LockWallpaperSystemd QUIET IMPORTED_TARGET libsystemd)
++if (TARGET PkgConfig::LockWallpaperSystemd)
++    target_sources(lockwallpaperconnection PRIVATE managed-identity.cpp managed-identity-monitor.cpp managed-identity-monitor.h)
++    target_link_libraries(lockwallpaperconnection PRIVATE PkgConfig::LockWallpaperSystemd Qt::Concurrent Qt::DBus Qt::WaylandClientPrivate)
++    target_compile_definitions(lockwallpaperconnection PRIVATE HAVE_MANAGED_LOCK_WALLPAPER)
++endif()
+ qt6_generate_wayland_protocol_client_sources(lockwallpaperconnection PRIVATE_CODE FILES
+     ${CMAKE_CURRENT_SOURCE_DIR}/kwin-lock-wallpaper-v1.xml)
+ target_link_libraries(plasmashell PRIVATE lockwallpaperconnection)
+diff --git a/shell/kwin-lock-wallpaper-v1.xml b/shell/kwin-lock-wallpaper-v1.xml
+index 0ae7882..ccc263a 100644
+--- a/shell/kwin-lock-wallpaper-v1.xml
++++ b/shell/kwin-lock-wallpaper-v1.xml
+@@ -22,6 +22,7 @@
+       <arg name="generation" type="uint"/>
+       <arg name="revision" type="uint" summary="strictly newer wallpaper revision"/>
+     </request>
++    <request name="destroy" type="destructor"/>
+     <event name="output">
+       <arg name="token" type="uint"/>
+       <arg name="generation" type="uint"/>
+diff --git a/shell/lockwallpaperconnection.cpp b/shell/lockwallpaperconnection.cpp
+index 5409710..ed9d09e 100644
+--- a/shell/lockwallpaperconnection.cpp
++++ b/shell/lockwallpaperconnection.cpp
+@@ -4,6 +4,11 @@
+ #include "lockwallpaperconnection.h"
+
+ #include "wayland-kwin-lock-wallpaper-v1-client-protocol.h"
++#ifdef HAVE_MANAGED_LOCK_WALLPAPER
++#include "managed-identity-monitor.h"
++#include <QtWaylandClient/private/qwaylanddisplay_p.h>
++#include <QtWaylandClient/private/qwaylandintegration_p.h>
++#endif
+ #include <wayland-client-protocol.h>
+
+ #include <QCoreApplication>
+@@ -53,12 +58,14 @@ public:
+         flush();
+     }
+
+-    Private(LockWallpaperConnection *q, wl_display *desktop)
++    Private(LockWallpaperConnection *q, wl_display *desktop, bool listenForGlobals = true)
+         : q(q)
+         , display(desktop)
+         , borrowed(true)
+     {
+-        listen();
++        if (listenForGlobals) {
++            listen();
++        }
+     }
+
+     void listen()
+@@ -89,7 +96,9 @@ public:
+         if (shm) {
+             wl_shm_destroy(shm);
+         }
+-        wl_registry_destroy(registry);
++        if (registry) {
++            wl_registry_destroy(registry);
++        }
+         if (!borrowed) {
+             wl_display_disconnect(display);
+         }
+@@ -183,6 +192,91 @@ public:
+     };
+ };
+
++class LockWallpaperConnection::ManagedDesktop
++{
++public:
++#ifdef HAVE_MANAGED_LOCK_WALLPAPER
++    ManagedDesktop(LockWallpaperConnection *controller, QtWaylandClient::QWaylandDisplay *desktop)
++        : controller(controller)
++        , desktop(desktop)
++    {
++        const auto reconsider = [this] { update(); };
++        QObject::connect(&monitor, &ManagedIdentity::Monitor::identityChanged, controller, reconsider);
++        QObject::connect(desktop, &QtWaylandClient::QWaylandDisplay::connected, &monitor, reconsider);
++        QObject::connect(desktop, &QtWaylandClient::QWaylandDisplay::globalAdded, &monitor, reconsider);
++        QObject::connect(desktop, &QtWaylandClient::QWaylandDisplay::globalRemoved, &monitor,
++                         [this](const QtWaylandClient::QWaylandDisplay::RegistryGlobal &global) {
++            if (this->controller->d && (global.id == this->controller->d->producerName || global.id == shmName)) {
++                detach();
++            }
++        });
++        monitor.start();
++    }
++
++    void detach()
++    {
++        if (!controller->d) {
++            return;
++        }
++        ++controller->m_epoch;
++        controller->d.reset();
++        Q_EMIT controller->connectionChanged();
++    }
++
++    void update()
++    {
++        const auto *identity = monitor.snapshot();
++        const auto session = QDBusConnection::sessionBus();
++        auto *native = desktop->wl_display();
++        const auto peer = native ? ManagedIdentity::Process::fromUnixSocket(wl_display_get_fd(native)) : std::nullopt;
++        if (!identity || !session.isConnected() || session.baseService().toStdString() != identity->shell.owner
++            || identity->shell.process.pid != getpid() || !identity->shell.process.live()
++            || !identity->compositor.process.live() || !identity->wrapper.process.live()
++            || !peer || !peer->live() || peer->pid != identity->wrapper.process.pid) {
++            detach();
++            return;
++        }
++        if (controller->d) {
++            return;
++        }
++        using Global = QtWaylandClient::QWaylandDisplay::RegistryGlobal;
++        const auto globals = desktop->globals();
++        const Global *producer = nullptr;
++        const Global *shm = nullptr;
++        for (const auto &global : globals) {
++            if (global.interface == QLatin1String(kwin_lock_wallpaper_v1_interface.name)) {
++                if (producer) {
++                    return;
++                }
++                producer = &global;
++            } else if (global.interface == QLatin1String(wl_shm_interface.name)) {
++                shm = &global;
++            }
++        }
++        if (!producer || !shm) {
++            return;
++        }
++
++        auto next = std::make_unique<Private>(controller, native, false);
++        next->producerName = producer->id;
++        shmName = shm->id;
++        next->shm = static_cast<wl_shm *>(wl_registry_bind(shm->registry, shmName, &wl_shm_interface, 1));
++        next->producer = static_cast<kwin_lock_wallpaper_v1 *>(
++            wl_registry_bind(producer->registry, producer->id, &kwin_lock_wallpaper_v1_interface, 1));
++        kwin_lock_wallpaper_v1_add_listener(next->producer, &Private::producerListener, next.get());
++        ++controller->m_epoch;
++        controller->d = std::move(next);
++        Q_EMIT controller->connectionChanged();
++    }
++
++private:
++    LockWallpaperConnection *const controller;
++    QtWaylandClient::QWaylandDisplay *const desktop;
++    ManagedIdentity::Monitor monitor;
++    uint32_t shmName = 0;
++#endif
++};
++
+ int LockWallpaperConnection::takeInheritedFd(const char *variable)
+ {
+     bool ok = false;
+@@ -246,11 +340,24 @@ void LockWallpaperConnection::useTestDesktopConnection()
+
+ void LockWallpaperConnection::releaseTestDesktopConnection()
+ {
++    m_managed.reset();
+     if (d && d->borrowed) {
+         d.reset();
+     }
+ }
+
++void LockWallpaperConnection::startManagedDesktopConnection()
++{
++#ifdef HAVE_MANAGED_LOCK_WALLPAPER
++    auto *integration = QtWaylandClient::QWaylandIntegration::instance();
++    if (!d && !m_managed && integration && integration->display()
++        && qEnvironmentVariableIntValue("PLASMA_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER") == 1
++        && qEnvironmentVariableIntValue("PLASMA_EXPERIMENTAL_LOCK_WALLPAPER") != 1) {
++        m_managed = std::make_unique<ManagedDesktop>(this, integration->display());
++    }
++#endif
++}
++
+ void LockWallpaperConnection::receiveTestConnection(int socket)
+ {
+     auto *notifier = new QSocketNotifier(socket, QSocketNotifier::Read, this);
+diff --git a/shell/lockwallpaperconnection.h b/shell/lockwallpaperconnection.h
+index 5459042..3d92961 100644
+--- a/shell/lockwallpaperconnection.h
++++ b/shell/lockwallpaperconnection.h
+@@ -35,6 +35,7 @@ public:
+     void receiveTestConnection(int socket);
+     void useTestDesktopConnection();
+     void releaseTestDesktopConnection();
++    void startManagedDesktopConnection();
+     bool hasConnection() const;
+     std::optional<Output> output(const QString &name) const;
+     void invalidate(const Output &output);
+@@ -49,4 +50,6 @@ private:
+     class Private;
+     std::unique_ptr<Private> d;
+     uint64_t m_epoch = 0;
++    class ManagedDesktop;
++    std::unique_ptr<ManagedDesktop> m_managed;
+ };
+diff --git a/shell/main.cpp b/shell/main.cpp
+index 7d249db..d60017b 100644
+--- a/shell/main.cpp
++++ b/shell/main.cpp
+@@ -105,6 +105,7 @@ int main(int argc, char *argv[])
+     // The gains are minimal, disable until it's fixed.
+     QCoreApplication::setAttribute(Qt::AA_DisableShaderDiskCache);
+
++    const bool inheritedWaylandSocket = qEnvironmentVariableIsSet("WAYLAND_SOCKET");
+     const int wallpaperFd = LockWallpaperConnection::takeInheritedFd("PLASMA_PRIVATE_LOCK_WALLPAPER_FD");
+     const int testGrantSocket = LockWallpaperConnection::takeInheritedFd("PLASMA_TEST_LOCK_WALLPAPER_GRANT_SOCKET");
+     QApplication app(argc, argv);
+@@ -232,6 +233,10 @@ int main(int argc, char *argv[])
+
+     KDBusService service(KDBusService::Unique | KDBusService::StartupOption(replace ? KDBusService::Replace : 0));
+
++    if (!inheritedWaylandSocket && wallpaperFd < 0 && testGrantSocket < 0 && !testDesktopConnection) {
++        LockWallpaperConnection::instance()->startManagedDesktopConnection();
++    }
++
+     corona.init();
+     SoftwareRendererNotifier::notifyIfRelevant();
+
+diff --git a/shell/managed-identity-monitor.cpp b/shell/managed-identity-monitor.cpp
+new file mode 100644
+index 0000000..ea5b903
+--- /dev/null
++++ b/shell/managed-identity-monitor.cpp
+@@ -0,0 +1,267 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "managed-identity-monitor.h"
++
++#include <QDBusArgument>
++#include <QDBusPendingCallWatcher>
++#include <QDBusServiceWatcher>
++#include <QLoggingCategory>
++#include <QSocketNotifier>
++#include <QtConcurrentRun>
++
++#include <unistd.h>
++
++namespace ManagedIdentity
++{
++namespace
++{
++Q_LOGGING_CATEGORY(lcIdentity, "org.kde.lockwallpaper.identity", QtInfoMsg)
++
++constexpr auto systemBus = "unix:path=/run/dbus/system_bus_socket";
++constexpr auto manager = "org.freedesktop.systemd1";
++constexpr auto userConnection = "wallpaper-identity-user";
++constexpr auto systemConnection = "wallpaper-identity-system";
++using namespace Qt::StringLiterals;
++
++QString busId(const QDBusConnection &bus)
++{
++    const auto driver = u"org.freedesktop.DBus"_s;
++    const auto call = QDBusMessage::createMethodCall(driver, u"/org/freedesktop/DBus"_s, driver, u"GetId"_s);
++    const auto reply = bus.call(call, QDBus::Block, 150);
++    if (reply.type() != QDBusMessage::ReplyMessage || reply.signature() != u"s"_s) {
++        return {};
++    }
++    return reply.arguments().constFirst().toString();
++}
++}
++
++Monitor::Monitor(QObject *parent)
++    : QObject(parent)
++    , m_address(QString::fromLocal8Bit(qgetenv("DBUS_SESSION_BUS_ADDRESS")))
++    , m_user(QString::fromLatin1(userConnection))
++    , m_system(QString::fromLatin1(systemConnection))
++{
++    m_retry.setInterval(1000);
++    m_expiry.setInterval(3000);
++    m_expiry.setTimerType(Qt::PreciseTimer);
++    m_expiry.setSingleShot(true);
++    connect(&m_retry, &QTimer::timeout, this, &Monitor::request);
++    connect(&m_expiry, &QTimer::timeout, this, &Monitor::invalidate);
++}
++
++Monitor::~Monitor()
++{
++    m_pids.clear();
++    QDBusConnection::disconnectFromBus(QString::fromLatin1(userConnection));
++    QDBusConnection::disconnectFromBus(QString::fromLatin1(systemConnection));
++}
++
++const Snapshot *Monitor::snapshot() const
++{
++    return m_active ? &*m_active : nullptr;
++}
++
++void Monitor::start()
++{
++    if (m_started || m_address != u"unix:path=/run/user/%1/bus"_s.arg(getuid())) {
++        return;
++    }
++    m_started = true;
++    m_user = QDBusConnection::connectToBus(m_address, QString::fromLatin1(userConnection));
++    m_system = QDBusConnection::connectToBus(QString::fromLatin1(systemBus), QString::fromLatin1(systemConnection));
++    for (auto *bus : {&m_user, &m_system}) {
++        auto names = QStringList{QString::fromLatin1(manager)};
++        if (bus == &m_user) {
++            names += {u"org.kde.KWin"_s, u"org.kde.KWinWrapper"_s, u"org.kde.plasmashell"_s};
++        }
++        auto *watch = new QDBusServiceWatcher(this);
++        watch->setConnection(*bus);
++        watch->setWatchMode(QDBusServiceWatcher::WatchForOwnerChange);
++        watch->setWatchedServices(names);
++        connect(watch, &QDBusServiceWatcher::serviceOwnerChanged, this, &Monitor::invalidate);
++    }
++    connect(&m_worker, &QFutureWatcherBase::finished, this, [this] {
++        const auto result = m_worker.result();
++        m_pending = false;
++        if (m_epoch != m_requestEpoch) {
++            return;
++        }
++        if (!result || std::chrono::steady_clock::now() - m_requestedAt > std::chrono::milliseconds(1700)
++            || !m_user.isConnected() || !m_system.isConnected()) {
++            invalidate();
++            return;
++        }
++        accept(*result);
++    });
++    m_retry.start();
++    request();
++}
++
++void Monitor::request()
++{
++    if (m_pending) {
++        return;
++    }
++    if (!m_user.isConnected() || !m_system.isConnected()) {
++        invalidate();
++        return; // Fail closed until the desktop starts again after bus loss.
++    }
++    m_pending = true;
++    m_requestEpoch = m_epoch;
++    m_requestedAt = std::chrono::steady_clock::now();
++    m_worker.setFuture(QtConcurrent::run([address = m_address.toStdString(), user = m_user, system = m_system, session = QDBusConnection::sessionBus()]() -> std::optional<Snapshot> {
++        auto snapshot = resolve(address);
++        if (!snapshot || snapshot->userBusId.empty() || snapshot->systemBusId.empty()) {
++            return std::nullopt;
++        }
++        // A unique name or subscription only means something on one bus instance.
++        if (busId(user).toStdString() != snapshot->userBusId
++            || busId(session).toStdString() != snapshot->userBusId
++            || busId(system).toStdString() != snapshot->systemBusId) {
++            return std::nullopt;
++        }
++        return snapshot;
++    }));
++}
++
++void Monitor::clear()
++{
++    m_pids.clear();
++    m_expiry.stop();
++    if (m_active) {
++        qCInfo(lcIdentity) << "Lock wallpaper identity revoked";
++        m_active.reset();
++        Q_EMIT identityChanged();
++    }
++}
++
++void Monitor::invalidate()
++{
++    ++m_epoch;
++    clear();
++}
++
++void Monitor::unitChanged(const QDBusMessage &message)
++{
++    // Properties on unrelated units must not cause revoke/regrant churn.
++    const auto path = message.path();
++    const auto prefix = u"/org/freedesktop/systemd1/unit/"_s;
++    if (!path.startsWith(prefix)) {
++        return;
++    }
++    const auto unit = QStringView(path).sliced(prefix.size());
++    if (unit != u"plasma_2dplasmashell_2eservice" && unit != u"plasma_2dkwin_5fwayland_2eservice"
++        && unit != u"user_40%1_2eservice"_s.arg(getuid())) {
++        return;
++    }
++    const auto args = message.arguments();
++    if (message.signature() != u"sa{sv}as"_s) {
++        invalidate();
++        return;
++    }
++    const auto changed = qdbus_cast<QVariantMap>(args.at(1));
++    const auto removed = args.at(2).toStringList();
++    const Service *service = nullptr;
++    if (m_active) {
++        if (unit == u"plasma_2dplasmashell_2eservice") {
++            service = &m_active->shell;
++        } else if (unit == u"plasma_2dkwin_5fwayland_2eservice") {
++            service = &m_active->wrapper;
++        } else {
++            service = &m_active->userManager;
++        }
++    }
++    // systemd can repeat values after unrelated jobs. Only exact matches
++    // against an active snapshot may be ignored; pending lookups stay guarded.
++    const QVariantMap expected = service
++        ? QVariantMap{{u"ActiveState"_s, u"active"_s},
++                      {u"MainPID"_s, service->mainPid},
++                      {u"InvocationID"_s, QByteArray(reinterpret_cast<const char *>(service->invocation.data()), service->invocation.size())}}
++        : QVariantMap{};
++    for (const auto &key : {u"ActiveState"_s, u"InvocationID"_s, u"MainPID"_s}) {
++        if (removed.contains(key)
++            || (changed.contains(key) && (!expected.contains(key)
++                || changed.value(key).metaType() != expected.value(key).metaType()
++                || changed.value(key) != expected.value(key)))) {
++            invalidate();
++            return;
++        }
++    }
++}
++
++void Monitor::subscribe(QDBusConnection &bus, Subscription &subscription, const std::string &owner)
++{
++    const auto name = QString::fromStdString(owner);
++    if (subscription.confirmed == name || (subscription.pending && subscription.hooked == name)) {
++        return;
++    }
++    subscription.confirmed.clear();
++    if (!subscription.hooked.isEmpty() && subscription.hooked != name) {
++        bus.disconnect(subscription.hooked, QString(), u"org.freedesktop.DBus.Properties"_s, u"PropertiesChanged"_s,
++                       this, SLOT(unitChanged(QDBusMessage)));
++        subscription.hooked.clear();
++    }
++    // Keep the hook across failed or superseded Subscribe calls: QtDBus
++    // rejects connecting the same hook again, which would block every retry.
++    if (subscription.hooked.isEmpty()) {
++        if (!bus.connect(name, QString(), u"org.freedesktop.DBus.Properties"_s, u"PropertiesChanged"_s,
++                         this, SLOT(unitChanged(QDBusMessage)))) {
++            qCWarning(lcIdentity) << "Cannot watch systemd unit changes from" << name;
++            return;
++        }
++        subscription.hooked = name;
++    }
++    auto call = QDBusMessage::createMethodCall(name, u"/org/freedesktop/systemd1"_s,
++                                                u"org.freedesktop.systemd1.Manager"_s, u"Subscribe"_s);
++    subscription.pending = true;
++    auto *watch = new QDBusPendingCallWatcher(bus.asyncCall(call, 1000), this);
++    connect(watch, &QDBusPendingCallWatcher::finished, this, [this, watch, &subscription, name, serial = ++subscription.serial] {
++        const auto reply = watch->reply();
++        watch->deleteLater();
++        if (serial != subscription.serial || subscription.hooked != name) {
++            return; // Superseded by a later call or an owner change.
++        }
++        subscription.pending = false;
++        if (reply.type() != QDBusMessage::ReplyMessage
++            && reply.errorName() != u"org.freedesktop.systemd1.AlreadySubscribed"_s) {
++            qCWarning(lcIdentity) << "systemd Subscribe failed on" << name << reply.errorName();
++            return; // The next accepted snapshot sends Subscribe again.
++        }
++        subscription.confirmed = name;
++        // A lookup already running may predate the subscription and miss a
++        // unit change. Discard it; the next retry can authorize.
++        invalidate();
++    });
++}
++
++void Monitor::accept(Snapshot snapshot)
++{
++    if (m_active && m_active->systemBusId == snapshot.systemBusId && m_active->userBusId == snapshot.userBusId
++        && m_active->systemManager.sameIdentity(snapshot.systemManager)
++        && m_active->userManager.sameIdentity(snapshot.userManager) && m_active->shell.sameIdentity(snapshot.shell)
++        && m_active->compositor.sameIdentity(snapshot.compositor) && m_active->wrapper.sameIdentity(snapshot.wrapper)) {
++        m_expiry.start();
++        return;
++    }
++    invalidate();
++    if (m_subscribedUser.confirmed != QString::fromStdString(snapshot.userManager.owner)
++        || m_subscribedSystem.confirmed != QString::fromStdString(snapshot.systemManager.owner)) {
++        subscribe(m_user, m_subscribedUser, snapshot.userManager.owner);
++        subscribe(m_system, m_subscribedSystem, snapshot.systemManager.owner);
++        // Never authorize from the snapshot used to start the subscription.
++        return;
++    }
++    for (const auto *service : {&snapshot.systemManager, &snapshot.userManager, &snapshot.shell, &snapshot.compositor, &snapshot.wrapper}) {
++        if (!service->process.live()) {
++            m_pids.clear();
++            return;
++        }
++        auto notifier = std::make_unique<QSocketNotifier>(*service->process.pidfd, QSocketNotifier::Read);
++        connect(notifier.get(), &QSocketNotifier::activated, this, [this] { invalidate(); });
++        m_pids.push_back(std::move(notifier));
++    }
++    m_active = std::move(snapshot);
++    m_expiry.start();
++    qCInfo(lcIdentity) << "Lock wallpaper identity granted to shell" << m_active->shell.process.pid;
++    Q_EMIT identityChanged();
++}
++}
+diff --git a/shell/managed-identity-monitor.h b/shell/managed-identity-monitor.h
+new file mode 100644
+index 0000000..4c6574e
+--- /dev/null
++++ b/shell/managed-identity-monitor.h
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include "managed-identity.h"
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QFutureWatcher>
++#include <QObject>
++#include <QTimer>
++
++#include <chrono>
++#include <memory>
++#include <vector>
++
++class QDBusServiceWatcher;
++class QSocketNotifier;
++
++namespace ManagedIdentity
++{
++// One monitor per consumer. Construct after its Qt session connection exists.
++class Monitor final : public QObject
++{
++    Q_OBJECT
++public:
++    explicit Monitor(QObject *parent = nullptr);
++    ~Monitor() override;
++
++    const Snapshot *snapshot() const;
++    void start();
++
++Q_SIGNALS:
++    void identityChanged();
++
++private Q_SLOTS:
++    void unitChanged(const QDBusMessage &message);
++
++private:
++    struct Subscription {
++        QString hooked; // Owner whose PropertiesChanged hook is connected.
++        QString confirmed; // Owner whose Subscribe call has succeeded.
++        uint64_t serial = 0;
++        bool pending = false;
++    };
++
++    void request();
++    void invalidate();
++    void accept(Snapshot snapshot);
++    void subscribe(QDBusConnection &bus, Subscription &subscription, const std::string &owner);
++    void clear();
++
++    QString m_address;
++    QDBusConnection m_user;
++    QDBusConnection m_system;
++    QTimer m_retry;
++    QTimer m_expiry;
++    QFutureWatcher<std::optional<Snapshot>> m_worker;
++    std::optional<Snapshot> m_active;
++    std::vector<std::unique_ptr<QSocketNotifier>> m_pids;
++    Subscription m_subscribedUser;
++    Subscription m_subscribedSystem;
++    std::chrono::steady_clock::time_point m_requestedAt;
++    uint64_t m_epoch = 0;
++    uint64_t m_requestEpoch = 0;
++    bool m_pending = false;
++    bool m_started = false;
++};
++}
+diff --git a/shell/managed-identity.cpp b/shell/managed-identity.cpp
+new file mode 100644
+index 0000000..37f209e
+--- /dev/null
++++ b/shell/managed-identity.cpp
+@@ -0,0 +1,295 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "managed-identity.h"
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cstdio>
++#include <fcntl.h>
++#include <poll.h>
++#include <string_view>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <systemd/sd-bus.h>
++
++namespace ManagedIdentity
++{
++namespace
++{
++using namespace std::chrono_literals;
++using Clock = std::chrono::steady_clock;
++using Bus = std::unique_ptr<sd_bus, decltype(&sd_bus_unref)>;
++using Message = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
++constexpr auto driver = "org.freedesktop.DBus";
++constexpr auto driverPath = "/org/freedesktop/DBus";
++constexpr auto systemd = "org.freedesktop.systemd1";
++constexpr auto managerPath = "/org/freedesktop/systemd1";
++constexpr auto managerInterface = "org.freedesktop.systemd1.Manager";
++
++std::optional<uint32_t> livePid(int fd)
++{
++    pollfd watched{fd, POLLIN, 0};
++    if (fd < 0 || poll(&watched, 1, 0) != 0) {
++        return {};
++    }
++    char path[64];
++    std::snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
++    const auto closeFile = [](FILE *file) { std::fclose(file); };
++    std::unique_ptr<FILE, decltype(closeFile)> file(std::fopen(path, "re"), closeFile);
++    if (!file) {
++        return {};
++    }
++    char line[128];
++    while (std::fgets(line, sizeof(line), file.get())) {
++        std::string_view field(line);
++        if (field.starts_with("Pid:\t")) {
++            uint32_t pid = 0;
++            const auto result = std::from_chars(field.data() + 5, field.data() + field.size(), pid);
++            if (result.ec == std::errc() && pid && result.ptr != field.data() + field.size() && *result.ptr == '\n'
++                && poll(&watched, 1, 0) == 0) {
++                return pid;
++            }
++            return {};
++        }
++    }
++    return {};
++}
++
++std::optional<Process> takeProcess(int fd)
++{
++    if (fd < 0) {
++        return {};
++    }
++    auto owned = std::shared_ptr<const int>(new int(fd), [](const int *value) {
++        close(*value);
++        delete value;
++    });
++    const auto pid = livePid(fd);
++    if (!pid) {
++        return {};
++    }
++    return Process{std::move(owned), *pid};
++}
++
++Bus connect(const std::string &address)
++{
++    sd_bus *raw = nullptr;
++    if (sd_bus_new(&raw) < 0) {
++        return Bus(nullptr, sd_bus_unref);
++    }
++    Bus bus(raw, sd_bus_unref);
++    if (address.empty() || sd_bus_set_address(raw, address.c_str()) < 0 || sd_bus_set_bus_client(raw, 1) < 0
++        || sd_bus_set_method_call_timeout(raw, 1500 * 1000) < 0
++        || sd_bus_negotiate_fds(raw, 1) < 0 || sd_bus_start(raw) < 0) {
++        bus.reset();
++    }
++    return bus;
++}
++
++class Queries
++{
++public:
++    template<typename... Args>
++    Message call(sd_bus *bus, const char *owner, const char *path, const char *interface, const char *member,
++                 const char *types, Args... args) const
++    {
++        sd_bus_message *raw = nullptr;
++        if (sd_bus_message_new_method_call(bus, &raw, owner, path, interface, member) < 0) {
++            return Message(nullptr, sd_bus_message_unref);
++        }
++        Message request(raw, sd_bus_message_unref);
++        const auto timeout = std::chrono::duration_cast<std::chrono::microseconds>(m_deadline - Clock::now());
++        if (timeout.count() <= 0 || sd_bus_message_set_auto_start(raw, 0) < 0 || sd_bus_message_append(raw, types, args...) < 0) {
++            return Message(nullptr, sd_bus_message_unref);
++        }
++        sd_bus_message *reply = nullptr;
++        if (sd_bus_call(bus, raw, timeout.count(), nullptr, &reply) < 0) {
++            return Message(nullptr, sd_bus_message_unref);
++        }
++        Message result(reply, sd_bus_message_unref);
++        const char *sender = sd_bus_message_get_sender(reply);
++        if (!sender || std::string_view(sender) != owner) {
++            result.reset();
++        }
++        return result;
++    }
++
++    std::string owner(sd_bus *bus, const char *name) const
++    {
++        const auto reply = call(bus, driver, driverPath, driver, "GetNameOwner", "s", name);
++        const char *unique;
++        return reply && sd_bus_message_read(reply.get(), "s", &unique) > 0 && unique[0] == ':' ? unique : "";
++    }
++
++    std::string id(sd_bus *bus) const
++    {
++        const auto reply = call(bus, driver, driverPath, driver, "GetId", "");
++        const char *value;
++        return reply && sd_bus_message_read(reply.get(), "s", &value) > 0 ? value : "";
++    }
++
++    std::optional<Process> process(sd_bus *bus, const std::string &owner, uint32_t uid) const
++    {
++        auto reply = call(bus, driver, driverPath, driver, "GetConnectionCredentials", "s", owner.c_str());
++        if (!reply || sd_bus_message_enter_container(reply.get(), 'a', "{sv}") <= 0) {
++            return {};
++        }
++        uint32_t reportedPid = 0;
++        uint32_t reportedUid = UINT32_MAX;
++        int fd = -1;
++        int next;
++        while ((next = sd_bus_message_enter_container(reply.get(), 'e', "sv")) > 0) {
++            const char *key;
++            if (sd_bus_message_read(reply.get(), "s", &key) <= 0) {
++                return {};
++            }
++            const std::string_view field(key);
++            int parsed;
++            if (field == "ProcessID") {
++                parsed = sd_bus_message_read(reply.get(), "v", "u", &reportedPid);
++            } else if (field == "UnixUserID") {
++                parsed = sd_bus_message_read(reply.get(), "v", "u", &reportedUid);
++            } else if (field == "ProcessFD") {
++                parsed = sd_bus_message_read(reply.get(), "v", "h", &fd);
++            } else {
++                parsed = sd_bus_message_skip(reply.get(), "v");
++            }
++            if (parsed <= 0 || sd_bus_message_exit_container(reply.get()) < 0) {
++                return {};
++            }
++        }
++        if (next < 0 || fd < 0 || reportedUid != uid) {
++            return {};
++        }
++        auto process = takeProcess(fcntl(fd, F_DUPFD_CLOEXEC, 3));
++        if (!process || process->pid != reportedPid) {
++            return {};
++        }
++        return process;
++    }
++
++    std::optional<Service> service(sd_bus *authority, const std::string &manager, std::string owner,
++                                   Process process, std::string_view expectedUnit, bool requireMain) const
++    {
++        if (!process.live()) {
++            return {};
++        }
++        const auto unitReply = call(authority, manager.c_str(), managerPath, managerInterface,
++                                    "GetUnitByPIDFD", "h", *process.pidfd);
++        const char *path;
++        const char *name;
++        const void *bytes;
++        size_t size;
++        if (!unitReply || sd_bus_message_read(unitReply.get(), "os", &path, &name) <= 0 || name != expectedUnit
++            || sd_bus_message_read_array(unitReply.get(), 'y', &bytes, &size) <= 0 || size != 16) {
++            return {};
++        }
++        const auto property = [&](const char *interface, const char *name) {
++            return call(authority, manager.c_str(), path, "org.freedesktop.DBus.Properties", "Get", "ss", interface, name);
++        };
++        Service result{std::move(owner), process, name, {}, 0};
++        std::copy_n(static_cast<const uint8_t *>(bytes), 16, result.invocation.begin());
++        const auto state = property("org.freedesktop.systemd1.Unit", "ActiveState");
++        const auto main = property("org.freedesktop.systemd1.Service", "MainPID");
++        const auto invocation = property("org.freedesktop.systemd1.Unit", "InvocationID");
++        const char *activeState;
++        if (!state || sd_bus_message_read(state.get(), "v", "s", &activeState) <= 0 || std::string_view(activeState) != "active"
++            || !main || sd_bus_message_read(main.get(), "v", "u", &result.mainPid) <= 0 || !result.mainPid
++            || (requireMain && result.mainPid != process.pid)
++            || !invocation || sd_bus_message_enter_container(invocation.get(), 'v', "ay") <= 0
++            || sd_bus_message_read_array(invocation.get(), 'y', &bytes, &size) <= 0 || size != result.invocation.size()
++            || !std::equal(result.invocation.begin(), result.invocation.end(), static_cast<const uint8_t *>(bytes))
++            || result.invocation == std::array<uint8_t, 16>{} || !process.live()) {
++            return {};
++        }
++        return result;
++    }
++
++private:
++    const Clock::time_point m_deadline = Clock::now() + 1500ms;
++};
++}
++
++std::optional<Process> Process::fromUnixSocket(int fd)
++{
++    int pidfd = -1;
++    socklen_t size = sizeof(pidfd);
++    if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &size) < 0) {
++        return {};
++    }
++    return takeProcess(pidfd);
++}
++
++bool Process::live() const
++{
++    return pidfd && livePid(*pidfd) == pid;
++}
++
++bool Service::sameIdentity(const Service &other) const
++{
++    return owner == other.owner && process.pid == other.process.pid && unit == other.unit
++        && invocation == other.invocation && mainPid == other.mainPid && process.live() && other.process.live();
++}
++
++std::optional<Snapshot> resolve(const std::string &userBusAddress)
++{
++    const auto uid = getuid();
++    const auto expectedBus = "unix:path=/run/user/" + std::to_string(uid) + "/bus";
++    if (userBusAddress != expectedBus) {
++        return {};
++    }
++    auto system = connect("unix:path=/run/dbus/system_bus_socket");
++    auto user = connect(expectedBus);
++    if (!system || !user) {
++        return {};
++    }
++    // On the supported socket-activated path the listening socket was made
++    // by the corresponding systemd manager, not by the broker.
++    const auto systemPeer = Process::fromUnixSocket(sd_bus_get_fd(system.get()));
++    const auto userPeer = Process::fromUnixSocket(sd_bus_get_fd(user.get()));
++    if (!systemPeer || systemPeer->pid != 1 || !userPeer) {
++        return {};
++    }
++    Queries query;
++    const auto systemId = query.id(system.get());
++    const auto userId = query.id(user.get());
++    const auto rootName = query.owner(system.get(), systemd);
++    const auto managerName = query.owner(user.get(), systemd);
++    const auto shellName = query.owner(user.get(), "org.kde.plasmashell");
++    const auto compositorName = query.owner(user.get(), "org.kde.KWin");
++    const auto wrapperName = query.owner(user.get(), "org.kde.KWinWrapper");
++    if (systemId.empty() || userId.empty() || rootName.empty() || managerName.empty()
++        || shellName.empty() || compositorName.empty() || wrapperName.empty()) {
++        return {};
++    }
++    const auto root = query.process(system.get(), rootName, 0);
++    const auto manager = query.process(user.get(), managerName, getuid());
++    if (!root || root->pid != systemPeer->pid || !manager || manager->pid != userPeer->pid
++        || !systemPeer->live() || !userPeer->live()) {
++        return {};
++    }
++    const auto anchored = query.service(system.get(), rootName, managerName, *manager,
++                                        "user@" + std::to_string(getuid()) + ".service", true);
++    if (!anchored) {
++        return {};
++    }
++    const auto shell = query.process(user.get(), shellName, getuid());
++    const auto compositor = query.process(user.get(), compositorName, getuid());
++    const auto wrapper = query.process(user.get(), wrapperName, getuid());
++    if (!shell || !compositor || !wrapper || wrapper->pid == compositor->pid) {
++        return {};
++    }
++    const auto s = query.service(user.get(), managerName, shellName, *shell, "plasma-plasmashell.service", true);
++    const auto c = query.service(user.get(), managerName, compositorName, *compositor, "plasma-kwin_wayland.service", false);
++    const auto w = query.service(user.get(), managerName, wrapperName, *wrapper, "plasma-kwin_wayland.service", true);
++    if (!s || !c || !w || c->invocation != w->invocation || c->mainPid != w->mainPid
++        || query.owner(system.get(), systemd) != rootName || query.owner(user.get(), systemd) != managerName
++        || query.owner(user.get(), "org.kde.plasmashell") != shellName || query.owner(user.get(), "org.kde.KWin") != compositorName
++        || query.owner(user.get(), "org.kde.KWinWrapper") != wrapperName
++        || !systemPeer->live() || !userPeer->live()
++        || !root->live() || !manager->live() || !shell->live() || !compositor->live() || !wrapper->live()) {
++        return {};
++    }
++    return Snapshot{userId, systemId, Service{rootName, *root, {}, {}, 1}, *anchored, *s, *c, *w};
++}
++}
+diff --git a/shell/managed-identity.h b/shell/managed-identity.h
+new file mode 100644
+index 0000000..d1ac9c1
+--- /dev/null
++++ b/shell/managed-identity.h
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++
++namespace ManagedIdentity
++{
++struct Process {
++    std::shared_ptr<const int> pidfd;
++    uint32_t pid = 0;
++
++    static std::optional<Process> fromUnixSocket(int fd);
++    bool live() const;
++};
++
++struct Service {
++    std::string owner;
++    Process process;
++    std::string unit;
++    std::array<uint8_t, 16> invocation;
++    uint32_t mainPid;
++
++    bool sameIdentity(const Service &other) const;
++};
++
++struct Snapshot {
++    std::string userBusId;
++    std::string systemBusId;
++    Service systemManager;
++    Service userManager;
++    Service shell;
++    Service compositor;
++    Service wrapper;
++};
++
++// Bounded blocking worker operation. Do not call from a GUI/event-loop thread.
++// It establishes a snapshot, not continuing authority.
++std::optional<Snapshot> resolve(const std::string &userBusAddress);
++}

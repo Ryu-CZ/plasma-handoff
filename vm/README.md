@@ -1,0 +1,74 @@
+# Build test guest
+
+Answers one question: can `plasma-handoff maint` build and test as a system
+user, in a system service, with no user session? Results are in
+[PACKAGING.md](../PACKAGING.md#build-and-tests-in-a-vm).
+
+Nothing here needs root or changes the host session. All files are in one
+cache directory.
+
+## Run
+
+```bash
+C=$HOME/.cache/plasma-handoff-maint/vm
+bash vm/make-image.sh "$C"      # guest system disk and kernel
+bash vm/make-payload.sh "$C"    # tool, patch repos, source mirrors
+bash vm/run.sh "$C" build sw    # full maint run
+bash vm/run.sh "$C" tests udmabuf udmabuf   # two test rounds, no rebuild
+```
+
+- Start the build in an idle cgroup; the guest takes `nproc-4` CPUs and 12 GB
+  (`VM_CPUS`, `VM_MEM`).
+- Rebuild the image after editing `packages.list`: move `system.img` away,
+  then run `make-image.sh`.
+- Rebuild the payload after editing the tool, its config (pins), `guest.sh` or
+  `variants.sh`. `tests` reuses the last build, so a changed patch needs
+  `build`.
+- Undo: `rm -rf -- "$HOME/.cache/plasma-handoff-maint/vm"`. If `root.*` is left
+  over from an aborted image build, remove it inside
+  `unshare --map-root-user --map-auto`.
+
+## Read the result
+
+`run.sh` exits 0 even when the build or the tests fail. Read these lines:
+
+| Line | Meaning |
+|---|---|
+| `build phase done, unit exit 0` | the maint run passed |
+| `tests: …` and the `TESTS` block | one result per test variant |
+| `--- sessions and user managers` | empty: no login session, no user manager |
+| `<variant>-<time>-<round> <test> pass` | `tests` phase, from `results/<label>/summary` |
+
+Logs, after the guest is off:
+
+```bash
+O=$(mktemp -d "$C/out.XXXXXX")
+debugfs -R "rdump /home/.local/state/plasma-handoff $O" "$C/work.img"
+```
+
+Build logs are under `/home/.cache/plasma-handoff-maint/runs`, test-only
+results under `/results`. `debugfs` prints ownership warnings; ignore them.
+
+## Parts
+
+| File | Does |
+|---|---|
+| `packages.list` | guest packages: Arch `depends` and `makedepends`, plus what the run needs beyond them |
+| `make-image.sh` | pacman into a directory in a user namespace, then `mkfs.ext4 -d` |
+| `make-payload.sh` | read-only input disk |
+| `run.sh`, `serial.py` | QEMU/KVM with no network, driven over the serial console |
+| `guest.sh` | build user, service units, evidence |
+| `variants.sh` | the six test variants without a rebuild |
+
+| Variant | Devices the service gets |
+|---|---|
+| `sw` | none (`PrivateDevices=yes`), software OpenGL |
+| `udmabuf` | only `/dev/udmabuf`: `DevicePolicy=closed`, group `kvm` (udev's default for that node) |
+
+## Limits
+
+- The guest has no network. Source and dependency downloads are not tested.
+- Software rendering only. Nothing here says anything about NVIDIA or real
+  displays.
+- The tool still uses paths under the build user's home.
+- QEMU comes from the lock project's cache (`QEMU_PREFIX`).

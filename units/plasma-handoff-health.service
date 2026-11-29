@@ -1,0 +1,15 @@
+# Checks the running session a minute after login and every 10 minutes:
+# resets crash-loop counters of patched programs that stay up, tells why a
+# login started stock, and records loaded packages for the next build.
+[Unit]
+Description=Check the patched Plasma session
+After=plasma-plasmashell.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/plasma-handoff/plasma-handoff health --watch
+Nice=10
+
+[Install]
+WantedBy=plasma-workspace.target

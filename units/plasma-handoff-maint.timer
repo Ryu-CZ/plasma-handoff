@@ -1,0 +1,12 @@
+# Catches updates made while logged out, and retries a rebuild that waited
+# for AC power (D4). A run with nothing to do takes about a second.
+[Unit]
+Description=Periodic check of the patched Plasma build
+
+[Timer]
+OnStartupSec=5min
+OnUnitInactiveSec=30min
+Unit=plasma-handoff-maint.service
+
+[Install]
+WantedBy=timers.target

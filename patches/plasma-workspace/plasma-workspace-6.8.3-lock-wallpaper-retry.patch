@@ -1,0 +1,111 @@
+diff --git a/shell/desktopview.cpp b/shell/desktopview.cpp
+index 5be592a..96e2bd5 100644
+--- a/shell/desktopview.cpp
++++ b/shell/desktopview.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "desktopview.h"
+ #include "containmentconfigview.h"
++#include "debug.h"
+ #include "screenpool.h"
+ #include "shellcorona.h"
+ 
+@@ -167,20 +168,33 @@ QScreen *DesktopView::screenToFollow() const
+     return m_screenToFollow;
+ }
+ 
+-QSharedPointer<QQuickItemGrabResult> DesktopView::grabWallpaperFrame() const
++// retryReason is set only when nothing else will reschedule the grab.
++QSharedPointer<QQuickItemGrabResult> DesktopView::grabWallpaperFrame(const char **retryReason) const
+ {
+-    if (!containment() || !isExposed() || enteredEditMode()) {
++    const auto retry = [retryReason](const char *reason) {
++        if (retryReason) {
++            *retryReason = reason;
++        }
++        return QSharedPointer<QQuickItemGrabResult>();
++    };
++    if (!containment() || enteredEditMode()) {
+         return {};
+     }
++    if (!isExposed()) {
++        return retry("window not exposed");
++    }
+ 
+     auto *item = qobject_cast<QQuickItem *>(containment()->property("wallpaperGraphicsObject").value<QObject *>());
+-    if (!item || !item->isVisible() || item->window() != this || item->property("loading").toBool()) {
++    if (!item || !item->isVisible() || item->window() != this) {
++        return retry("no visible wallpaper item");
++    }
++    if (item->property("loading").toBool()) {
+         return {};
+     }
+ 
+     // Skip incomplete geometry rather than stretching a wallpaper from the wrong viewport.
+     if (item->mapRectToItem(contentItem(), QRectF(QPointF(), item->size())) != QRectF(QPointF(), size())) {
+-        return {};
++        return retry("wallpaper geometry incomplete");
+     }
+ 
+     return item->grabToImage(size());
+@@ -228,6 +242,7 @@ void DesktopView::scheduleLockWallpaper()
+     m_pendingWallpaperFrame.reset();
+     revokeLockWallpaper();
+     m_lockWallpaperTimer->stop();
++    m_lockWallpaperRetries = 0;
+     if (LockWallpaperConnection::instance()->hasConnection()
+         || qEnvironmentVariableIntValue("PLASMA_EXPERIMENTAL_LOCK_WALLPAPER") == 1) {
+         m_lockWallpaperTimer->start();
+@@ -268,10 +283,30 @@ void DesktopView::publishLockWallpaper()
+     if (usePrivate && !output) {
+         return;
+     }
+-    m_pendingWallpaperFrame = grabWallpaperFrame();
++    const char *retryReason = nullptr;
++    m_pendingWallpaperFrame = grabWallpaperFrame(&retryReason);
+     if (!m_pendingWallpaperFrame) {
++        if (!retryReason) {
++            return;
++        }
++        // Exposure and item geometry can settle after the timer fired, and
++        // neither reschedules on its own. Retry every 250 ms for up to 10 s.
++        constexpr int maxRetries = 40;
++        if (m_lockWallpaperRetries == 0) {
++            qCInfo(PLASMASHELL) << "Lock wallpaper for" << screenToFollow()->name() << "not grabbed:" << retryReason << "- retrying";
++        }
++        if (m_lockWallpaperRetries < maxRetries) {
++            ++m_lockWallpaperRetries;
++            m_lockWallpaperTimer->start();
++        } else {
++            qCWarning(PLASMASHELL) << "Lock wallpaper for" << screenToFollow()->name() << "not grabbed after 10 s:" << retryReason;
++        }
+         return;
+     }
++    if (m_lockWallpaperRetries > 0) {
++        qCInfo(PLASMASHELL) << "Lock wallpaper for" << screenToFollow()->name() << "grabbed after" << m_lockWallpaperRetries << "retries";
++        m_lockWallpaperRetries = 0;
++    }
+     const QPointer result(m_pendingWallpaperFrame.get());
+     connect(result, &QQuickItemGrabResult::ready, this, [this, result, output]() {
+         if (!result || result != m_pendingWallpaperFrame.get()) {
+diff --git a/shell/desktopview.h b/shell/desktopview.h
+index 406854c..4eb8961 100644
+--- a/shell/desktopview.h
++++ b/shell/desktopview.h
+@@ -71,7 +71,7 @@ public:
+     QScreen *screenToFollow() const;
+ 
+     // Development readback of the wallpaper subtree, not the composed desktop.
+-    QSharedPointer<QQuickItemGrabResult> grabWallpaperFrame() const;
++    QSharedPointer<QQuickItemGrabResult> grabWallpaperFrame(const char **retryReason = nullptr) const;
+ 
+     void adaptToScreen();
+     void showEvent(QShowEvent *) override;
+@@ -132,6 +132,7 @@ private:
+     void publishLockWallpaper();
+ 
+     QTimer *m_lockWallpaperTimer = nullptr;
++    int m_lockWallpaperRetries = 0;
+     QMetaObject::Connection m_wallpaperChangedConnection;
+     QMetaObject::Connection m_wallpaperLoadingConnection;
+     QMetaObject::Connection m_wallpaperConfigConnection;

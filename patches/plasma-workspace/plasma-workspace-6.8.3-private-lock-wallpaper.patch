@@ -1,0 +1,766 @@
+diff --git a/shell/CMakeLists.txt b/shell/CMakeLists.txt
+index 05393e8..258f437 100644
+--- a/shell/CMakeLists.txt
++++ b/shell/CMakeLists.txt
+@@ -105,6 +105,12 @@ qt6_generate_wayland_protocol_client_sources(plasmashell_osd
+         ${PLASMA_WAYLAND_PROTOCOLS_DIR}/plasma-shell.xml
+ )
+ 
++add_library(lockwallpaperconnection STATIC lockwallpaperconnection.cpp lockwallpaperconnection.h)
++target_link_libraries(lockwallpaperconnection PUBLIC Qt::Gui PRIVATE Wayland::Client Qt::WaylandClient)
++qt6_generate_wayland_protocol_client_sources(lockwallpaperconnection PRIVATE_CODE FILES
++    ${CMAKE_CURRENT_SOURCE_DIR}/kwin-lock-wallpaper-v1.xml)
++target_link_libraries(plasmashell PRIVATE lockwallpaperconnection)
++
+ target_sources(plasmashell PRIVATE ${plasma_shell_SRCS})
+ 
+ target_link_libraries(plasmashell PRIVATE
+diff --git a/shell/autotests/CMakeLists.txt b/shell/autotests/CMakeLists.txt
+index 7c94c19..cabb3bf 100644
+--- a/shell/autotests/CMakeLists.txt
++++ b/shell/autotests/CMakeLists.txt
+@@ -35,6 +35,7 @@ MACRO(PLASMASHELL_UNIT_TESTS)
+                kconfig_add_kcfg_files(test_SRCS ../../kcms/colors/colorssettings.kcfgc GENERATE_MOC)
+ 
+                add_executable(${_testname} ${test_SRCS})
++               target_link_libraries(${_testname} lockwallpaperconnection)
+                target_link_libraries(${_testname}
+                             Qt::Test
+                             Qt::Gui
+diff --git a/shell/desktopview.cpp b/shell/desktopview.cpp
+index bcbb970..5be592a 100644
+--- a/shell/desktopview.cpp
++++ b/shell/desktopview.cpp
+@@ -66,11 +66,18 @@ DesktopView::DesktopView(Plasma::Corona *corona, QScreen *targetScreen)
+ 
+     QObject::connect(corona, &Plasma::Corona::kPackageChanged, this, &DesktopView::coronaPackageChanged);
+ 
+-    if (KWindowSystem::isPlatformWayland() && qEnvironmentVariableIntValue("PLASMA_EXPERIMENTAL_LOCK_WALLPAPER") == 1) {
++    auto *wallpaperConnection = LockWallpaperConnection::instance();
++    if (KWindowSystem::isPlatformWayland() && wallpaperConnection) {
+         m_lockWallpaperTimer = new QTimer(this);
+         m_lockWallpaperTimer->setSingleShot(true);
+         m_lockWallpaperTimer->setInterval(250);
+         connect(m_lockWallpaperTimer, &QTimer::timeout, this, &DesktopView::publishLockWallpaper);
++        connect(wallpaperConnection, &LockWallpaperConnection::connectionChanged, this, &DesktopView::trackLockWallpaper);
++        connect(wallpaperConnection, &LockWallpaperConnection::outputChanged, this, [this](const QString &name) {
++            if (screenToFollow() && screenToFollow()->name() == name) {
++                scheduleLockWallpaper();
++            }
++        });
+         connect(this, &ContainmentView::containmentChanged, this, &DesktopView::trackLockWallpaper);
+         connect(this, &DesktopView::screenToFollowChanged, this, &DesktopView::scheduleLockWallpaper);
+         connect(this, &DesktopView::geometryChanged, this, &DesktopView::scheduleLockWallpaper);
+@@ -81,4 +88,5 @@ DesktopView::DesktopView(Plasma::Corona *corona, QScreen *targetScreen)
+                 scheduleLockWallpaper();
+             }
+         });
++        trackLockWallpaper();
+     }
+@@ -110,6 +118,8 @@ DesktopView::~DesktopView()
+     disconnect(m_wallpaperChangedConnection);
+     disconnect(m_wallpaperLoadingConnection);
+     disconnect(m_wallpaperConfigConnection);
++    disconnect(m_lockWallpaperReadyConnection);
++    revokeLockWallpaper();
+     m_lockWallpaperTimer = nullptr;
+ }
+ 
+@@ -193,10 +203,14 @@ void DesktopView::trackLockWallpaper()
+     disconnect(m_wallpaperChangedConnection);
+     disconnect(m_wallpaperLoadingConnection);
+     disconnect(m_wallpaperConfigConnection);
++    disconnect(m_lockWallpaperReadyConnection);
+     if (auto *desktop = containment()) {
+         m_wallpaperChangedConnection = connect(desktop, &Plasma::Containment::wallpaperGraphicsObjectChanged, this, &DesktopView::trackLockWallpaper);
+         if (auto *wallpaper = desktop->property("wallpaperGraphicsObject").value<QObject *>()) {
+             m_wallpaperLoadingConnection = connect(wallpaper, SIGNAL(isLoadingChanged()), this, SLOT(scheduleLockWallpaper()));
++            if (wallpaper->metaObject()->indexOfProperty("lockWallpaperReady") >= 0) {
++                m_lockWallpaperReadyConnection = connect(wallpaper, SIGNAL(lockWallpaperReadyChanged()), this, SLOT(scheduleLockWallpaper()));
++            }
+             if (auto *config = qobject_cast<QQmlPropertyMap *>(wallpaper->property("configuration").value<QObject *>())) {
+                 m_wallpaperConfigConnection = connect(config, &QQmlPropertyMap::valueChanged, this, &DesktopView::scheduleLockWallpaper);
+             }
+@@ -212,10 +226,22 @@ void DesktopView::scheduleLockWallpaper()
+     }
+ 
+     m_pendingWallpaperFrame.reset();
++    revokeLockWallpaper();
++    m_lockWallpaperTimer->stop();
++    if (LockWallpaperConnection::instance()->hasConnection()
++        || qEnvironmentVariableIntValue("PLASMA_EXPERIMENTAL_LOCK_WALLPAPER") == 1) {
++        m_lockWallpaperTimer->start();
++    }
++}
++
++void DesktopView::revokeLockWallpaper()
++{
++    if (const auto output = std::exchange(m_privateWallpaperOutput, {})) {
++        LockWallpaperConnection::instance()->invalidate(*output);
++    }
+     if (!m_publishedWallpaperOutput.isEmpty()) {
+         sendLockWallpaper(std::exchange(m_publishedWallpaperOutput, {}), QImage());
+     }
+-    m_lockWallpaperTimer->start();
+ }
+ 
+ void DesktopView::publishLockWallpaper()
+@@ -227,20 +253,42 @@ void DesktopView::publishLockWallpaper()
+     if (plugin != u"org.kde.color" && plugin != u"org.kde.image") {
+         return;
+     }
++    const auto *connection = LockWallpaperConnection::instance();
++    const bool usePrivate = connection->hasConnection();
++    if (!usePrivate && qEnvironmentVariableIntValue("PLASMA_EXPERIMENTAL_LOCK_WALLPAPER") != 1) {
++        return;
++    }
++    if (usePrivate && plugin == u"org.kde.image") {
++        const auto *wallpaper = containment()->property("wallpaperGraphicsObject").value<QObject *>();
++        if (!wallpaper || !wallpaper->property("lockWallpaperReady").toBool()) {
++            return;
++        }
++    }
++    const auto output = usePrivate ? connection->output(screenToFollow()->name()) : std::nullopt;
++    if (usePrivate && !output) {
++        return;
++    }
+     m_pendingWallpaperFrame = grabWallpaperFrame();
+     if (!m_pendingWallpaperFrame) {
+         return;
+     }
+     const QPointer result(m_pendingWallpaperFrame.get());
+-    connect(result, &QQuickItemGrabResult::ready, this, [this, result]() {
++    connect(result, &QQuickItemGrabResult::ready, this, [this, result, output]() {
+         if (!result || result != m_pendingWallpaperFrame.get()) {
+             return;
+         }
+         const auto grab = std::exchange(m_pendingWallpaperFrame, {});
+         const QImage frame = grab->image().convertToFormat(QImage::Format_RGB32);
+         if (screenToFollow() && !frame.isNull() && frame.sizeInBytes() <= 40 * 1024 * 1024) {
+-            m_publishedWallpaperOutput = screenToFollow()->name();
+-            sendLockWallpaper(m_publishedWallpaperOutput, frame);
++            auto *connection = LockWallpaperConnection::instance();
++            if (output) {
++                if (connection->output(screenToFollow()->name()) == output && connection->submit(*output, frame)) {
++                    m_privateWallpaperOutput = output;
++                }
++            } else if (!connection->hasConnection() && qEnvironmentVariableIntValue("PLASMA_EXPERIMENTAL_LOCK_WALLPAPER") == 1) {
++                m_publishedWallpaperOutput = screenToFollow()->name();
++                sendLockWallpaper(m_publishedWallpaperOutput, frame);
++            }
+         }
+     }, Qt::QueuedConnection);
+ }
+diff --git a/shell/desktopview.h b/shell/desktopview.h
+index 71d9117..406854c 100644
+--- a/shell/desktopview.h
++++ b/shell/desktopview.h
+@@ -15,6 +15,7 @@
+ #include <QSharedPointer>
+ 
+ #include "config-workspace.h"
++#include "lockwallpaperconnection.h"
+ #include "panelview.h"
+ 
+ namespace LayerShellQt
+@@ -135,6 +136,9 @@ private:
+     QMetaObject::Connection m_wallpaperLoadingConnection;
+     QMetaObject::Connection m_wallpaperConfigConnection;
+     QSharedPointer<QQuickItemGrabResult> m_pendingWallpaperFrame;
++    std::optional<LockWallpaperConnection::Output> m_privateWallpaperOutput;
++    QMetaObject::Connection m_lockWallpaperReadyConnection;
++    void revokeLockWallpaper();
+     QString m_publishedWallpaperOutput;
+ 
+     std::optional<QColor> m_accentColor;
+diff --git a/shell/kwin-lock-wallpaper-v1.xml b/shell/kwin-lock-wallpaper-v1.xml
+new file mode 100644
+index 0000000..0ae7882
+--- /dev/null
++++ b/shell/kwin-lock-wallpaper-v1.xml
+@@ -0,0 +1,36 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="kwin_lock_wallpaper_v1">
++  <copyright>SPDX-License-Identifier: MIT</copyright>
++  <interface name="kwin_lock_wallpaper_v1" version="1">
++    <description summary="private wallpaper-only producer">
++      Available only on the compositor-selected producer connection.
++      Output identifiers are scoped to this connection. A new generation
++      resets the wallpaper revision to zero and starts with no pixels.
++      A submitted buffer must be an opaque XRGB8888 SHM buffer of the
++      announced size. Each submission must wait for wl_buffer.release
++      before reusing its storage. Submissions during lock are ignored;
++      invalidations remain effective.
++    </description>
++    <request name="submit">
++      <arg name="token" type="uint"/>
++      <arg name="generation" type="uint"/>
++      <arg name="revision" type="uint"/>
++      <arg name="buffer" type="object" interface="wl_buffer"/>
++    </request>
++    <request name="invalidate">
++      <arg name="token" type="uint"/>
++      <arg name="generation" type="uint"/>
++      <arg name="revision" type="uint" summary="strictly newer wallpaper revision"/>
++    </request>
++    <event name="output">
++      <arg name="token" type="uint"/>
++      <arg name="generation" type="uint"/>
++      <arg name="width" type="int"/>
++      <arg name="height" type="int"/>
++      <arg name="name" type="string" summary="diagnostic output name"/>
++    </event>
++    <event name="removed">
++      <arg name="token" type="uint"/>
++    </event>
++  </interface>
++</protocol>
+diff --git a/shell/lockwallpaperconnection.cpp b/shell/lockwallpaperconnection.cpp
+new file mode 100644
+index 0000000..9bbbf84
+--- /dev/null
++++ b/shell/lockwallpaperconnection.cpp
+@@ -0,0 +1,299 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "lockwallpaperconnection.h"
++
++#include "wayland-kwin-lock-wallpaper-v1-client-protocol.h"
++#include <wayland-client-protocol.h>
++
++#include <QCoreApplication>
++#include <QHash>
++#include <QImage>
++#include <QPointer>
++#include <QSocketNotifier>
++#include <QTemporaryFile>
++
++#include <cerrno>
++#include <cstring>
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++static QPointer<LockWallpaperConnection> s_connection;
++
++class LockWallpaperConnection::Private
++{
++public:
++    struct Entry {
++        QString name;
++        Output output;
++    };
++
++    explicit Private(LockWallpaperConnection *q, int fd)
++        : q(q)
++        , display(wl_display_connect_to_fd(fd))
++    {
++        if (!display) {
++            return;
++        }
++        registry = wl_display_get_registry(display);
++        wl_registry_add_listener(registry, &registryListener, this);
++        reader = new QSocketNotifier(wl_display_get_fd(display), QSocketNotifier::Read, q);
++        writer = new QSocketNotifier(wl_display_get_fd(display), QSocketNotifier::Write, q);
++        writer->setEnabled(false);
++        QObject::connect(reader, &QSocketNotifier::activated, q, [this] {
++            if (wl_display_dispatch(display) < 0) {
++                connectionLost();
++            } else {
++                flush();
++            }
++        });
++        QObject::connect(writer, &QSocketNotifier::activated, q, [this] { flush(); });
++        flush();
++    }
++
++    ~Private()
++    {
++        close();
++        delete reader;
++        delete writer;
++    }
++
++    void close()
++    {
++        if (!display) {
++            return;
++        }
++        reader->setEnabled(false);
++        writer->setEnabled(false);
++        if (producer) {
++            kwin_lock_wallpaper_v1_destroy(producer);
++        }
++        if (shm) {
++            wl_shm_destroy(shm);
++        }
++        wl_registry_destroy(registry);
++        wl_display_disconnect(display);
++        display = nullptr;
++        entries.clear();
++    }
++
++    void connectionLost()
++    {
++        close();
++        QMetaObject::invokeMethod(q, [controller = q, epoch = q->m_epoch] {
++            if (controller->m_epoch == epoch) {
++                Q_EMIT controller->connectionChanged();
++            }
++        }, Qt::QueuedConnection);
++    }
++
++    bool flush()
++    {
++        if (!display) {
++            return false;
++        }
++        if (wl_display_flush(display) >= 0) {
++            writer->setEnabled(false);
++            return true;
++        }
++        if (errno == EAGAIN) {
++            writer->setEnabled(true);
++            return true;
++        }
++        connectionLost();
++        return false;
++    }
++
++    LockWallpaperConnection *q;
++    wl_display *display;
++    wl_registry *registry = nullptr;
++    wl_shm *shm = nullptr;
++    kwin_lock_wallpaper_v1 *producer = nullptr;
++    QSocketNotifier *reader = nullptr;
++    QSocketNotifier *writer = nullptr;
++    QHash<uint32_t, Entry> entries;
++
++    static constexpr kwin_lock_wallpaper_v1_listener producerListener{
++        [](void *data, kwin_lock_wallpaper_v1 *, uint32_t token, uint32_t generation, int width, int height, const char *name) {
++            auto *self = static_cast<Private *>(data);
++            const QString outputName = QString::fromUtf8(name);
++            self->entries.insert(token, Entry{outputName, Output{self->q->m_epoch, token, generation, 0, QSize(width, height)}});
++            Q_EMIT self->q->outputChanged(outputName);
++        },
++        [](void *data, kwin_lock_wallpaper_v1 *, uint32_t token) {
++            auto *self = static_cast<Private *>(data);
++            const auto it = self->entries.find(token);
++            if (it != self->entries.end()) {
++                const QString name = it->name;
++                self->entries.erase(it);
++                Q_EMIT self->q->outputChanged(name);
++            }
++        },
++    };
++    static constexpr wl_registry_listener registryListener{
++        [](void *data, wl_registry *registry, uint32_t id, const char *interface, uint32_t) {
++            auto *self = static_cast<Private *>(data);
++            if (!self->producer && qstrcmp(interface, kwin_lock_wallpaper_v1_interface.name) == 0) {
++                self->producer = static_cast<kwin_lock_wallpaper_v1 *>(wl_registry_bind(registry, id, &kwin_lock_wallpaper_v1_interface, 1));
++                kwin_lock_wallpaper_v1_add_listener(self->producer, &producerListener, self);
++            } else if (!self->shm && qstrcmp(interface, wl_shm_interface.name) == 0) {
++                self->shm = static_cast<wl_shm *>(wl_registry_bind(registry, id, &wl_shm_interface, 1));
++            }
++        },
++        [](void *, wl_registry *, uint32_t) {},
++    };
++};
++
++int LockWallpaperConnection::takeInheritedFd(const char *variable)
++{
++    bool ok = false;
++    const int fd = qEnvironmentVariableIntValue(variable, &ok);
++    qunsetenv(variable);
++    if (!ok || fd < 3) {
++        return -1;
++    }
++    sockaddr_storage address{};
++    socklen_t length = sizeof(address);
++    if (getpeername(fd, reinterpret_cast<sockaddr *>(&address), &length) < 0 || address.ss_family != AF_UNIX) {
++        return -1;
++    }
++    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
++        ::close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++void LockWallpaperConnection::initialize(int fd)
++{
++    s_connection = new LockWallpaperConnection;
++    if (fd >= 0) {
++        s_connection->setConnectionFd(fd);
++    }
++}
++
++LockWallpaperConnection *LockWallpaperConnection::instance()
++{
++    return s_connection;
++}
++
++LockWallpaperConnection::LockWallpaperConnection()
++    : QObject(QCoreApplication::instance())
++{
++}
++
++void LockWallpaperConnection::setConnectionFd(int fd)
++{
++    ++m_epoch;
++    d.reset();
++    if (fd >= 0) {
++        d = std::make_unique<Private>(this, fd);
++    }
++    Q_EMIT connectionChanged();
++}
++
++bool LockWallpaperConnection::hasConnection() const
++{
++    return d && d->display;
++}
++
++void LockWallpaperConnection::receiveTestConnection(int socket)
++{
++    auto *notifier = new QSocketNotifier(socket, QSocketNotifier::Read, this);
++    const auto closeSocket = connect(notifier, &QObject::destroyed, this, [socket] { ::close(socket); });
++    connect(notifier, &QSocketNotifier::activated, this, [this, notifier, socket, closeSocket] {
++        // One-shot fixture channel. The actual producer connection arrives here, not at exec.
++        char byte;
++        iovec payload{&byte, sizeof(byte)};
++        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
++        msghdr message{};
++        message.msg_iov = &payload;
++        message.msg_iovlen = 1;
++        message.msg_control = control;
++        message.msg_controllen = sizeof(control);
++        const auto received = recvmsg(socket, &message, MSG_CMSG_CLOEXEC);
++        notifier->setEnabled(false);
++        notifier->deleteLater();
++        disconnect(closeSocket);
++        ::close(socket);
++        const auto *header = CMSG_FIRSTHDR(&message);
++        if (received < 0 || !header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS) {
++            return;
++        }
++        const size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++        for (size_t i = 0; i < count; ++i) {
++            int fd;
++            std::memcpy(&fd, CMSG_DATA(header) + i * sizeof(fd), sizeof(fd));
++            if (count == 1 && received == 1 && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
++                setConnectionFd(fd);
++            } else {
++                ::close(fd);
++            }
++        }
++    });
++}
++
++LockWallpaperConnection::~LockWallpaperConnection() = default;
++
++std::optional<LockWallpaperConnection::Output> LockWallpaperConnection::output(const QString &name) const
++{
++    if (!hasConnection()) {
++        return std::nullopt;
++    }
++    std::optional<Output> result;
++    for (const auto &entry : d->entries) {
++        if (entry.name == name) {
++            if (result) {
++                return std::nullopt;
++            }
++            result = entry.output;
++        }
++    }
++    return result;
++}
++
++void LockWallpaperConnection::invalidate(const Output &output)
++{
++    if (!hasConnection()) {
++        return;
++    }
++    auto it = d->entries.find(output.token);
++    if (it == d->entries.end() || it->output != output) {
++        return;
++    }
++    if (output.revision == UINT32_MAX) {
++        d->connectionLost(); // Do not wrap into an older revision.
++        return;
++    }
++    kwin_lock_wallpaper_v1_invalidate(d->producer, output.token, output.generation, ++it->output.revision);
++    d->flush();
++}
++
++bool LockWallpaperConnection::submit(const Output &output, const QImage &image)
++{
++    if (!hasConnection()) {
++        return false;
++    }
++    const auto it = d->entries.constFind(output.token);
++    if (it == d->entries.cend() || it->output != output || !d->shm || image.isNull()
++        || image.size() != output.size || image.format() != QImage::Format_RGB32
++        || image.sizeInBytes() > 40 * 1024 * 1024) {
++        return false;
++    }
++
++    QTemporaryFile file;
++    if (!file.open()
++        || file.write(reinterpret_cast<const char *>(image.constBits()), image.sizeInBytes()) != image.sizeInBytes()
++        || !file.flush()) {
++        return false;
++    }
++    auto *pool = wl_shm_create_pool(d->shm, file.handle(), image.sizeInBytes());
++    auto *buffer = wl_shm_pool_create_buffer(pool, 0, image.width(), image.height(), image.bytesPerLine(), WL_SHM_FORMAT_XRGB8888);
++    kwin_lock_wallpaper_v1_submit(d->producer, output.token, output.generation, output.revision, buffer);
++    // Each submission owns a fresh file. It is never reused, and KWin processes
++    // the submit before either destroy request on the ordered connection.
++    wl_buffer_destroy(buffer);
++    wl_shm_pool_destroy(pool);
++    return d->flush();
++}
+diff --git a/shell/lockwallpaperconnection.h b/shell/lockwallpaperconnection.h
+new file mode 100644
+index 0000000..d53538f
+--- /dev/null
++++ b/shell/lockwallpaperconnection.h
+@@ -0,0 +1,50 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include <QObject>
++#include <QString>
++#include <QSize>
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++
++class QImage;
++
++class LockWallpaperConnection : public QObject
++{
++    Q_OBJECT
++public:
++    struct Output {
++        uint64_t epoch;
++        uint32_t token;
++        uint32_t generation;
++        uint32_t revision;
++        QSize size;
++        bool operator==(const Output &) const = default;
++    };
++
++    static int takeInheritedFd(const char *variable);
++    static void initialize(int fd);
++    static LockWallpaperConnection *instance();
++    ~LockWallpaperConnection() override;
++
++    void setConnectionFd(int fd);
++    void receiveTestConnection(int socket);
++    bool hasConnection() const;
++    std::optional<Output> output(const QString &name) const;
++    void invalidate(const Output &output);
++    bool submit(const Output &output, const QImage &image);
++
++Q_SIGNALS:
++    void connectionChanged();
++    void outputChanged(const QString &name);
++
++private:
++    LockWallpaperConnection();
++    class Private;
++    std::unique_ptr<Private> d;
++    uint64_t m_epoch = 0;
++};
+diff --git a/shell/main.cpp b/shell/main.cpp
+index d756dab..e5ac5fd 100644
+--- a/shell/main.cpp
++++ b/shell/main.cpp
+@@ -8,6 +8,7 @@
+ */
+ 
+ #include "debug.h"
++#include "lockwallpaperconnection.h"
+ #include "shellcorona.h"
+ #include "softwarerendernotifier.h"
+ #ifdef WITH_KUSERFEEDBACKCORE
+@@ -103,7 +104,13 @@ int main(int argc, char *argv[])
+     // The gains are minimal, disable until it's fixed.
+     QCoreApplication::setAttribute(Qt::AA_DisableShaderDiskCache);
+ 
++    const int wallpaperFd = LockWallpaperConnection::takeInheritedFd("PLASMA_PRIVATE_LOCK_WALLPAPER_FD");
++    const int testGrantSocket = LockWallpaperConnection::takeInheritedFd("PLASMA_TEST_LOCK_WALLPAPER_GRANT_SOCKET");
+     QApplication app(argc, argv);
++    LockWallpaperConnection::initialize(wallpaperFd);
++    if (testGrantSocket >= 0) {
++        LockWallpaperConnection::instance()->receiveTestConnection(testGrantSocket);
++    }
+ 
+     qunsetenv("QT_WAYLAND_DISABLE_FIXED_POSITIONS");
+     qputenv("QT_WAYLAND_RECONNECT", "1");
+diff --git a/wallpapers/image/imagepackage/contents/ui/ImageStackView.qml b/wallpapers/image/imagepackage/contents/ui/ImageStackView.qml
+index 4b80741..af78c90 100644
+--- a/wallpapers/image/imagepackage/contents/ui/ImageStackView.qml
++++ b/wallpapers/image/imagepackage/contents/ui/ImageStackView.qml
+@@ -25,6 +25,27 @@ QQC2.StackView {
+     readonly property url modelImage: mediaProxy.modelImage
+     property bool forceImageAnimation: false
+
++    // Do not snapshot an outgoing image or a half-finished crossfade.
++    readonly property bool lockWallpaperReady: !reloadQueued && !busy && !pendingImage && !!currentItem
++        && (mediaProxy.backgroundType === Wallpaper.BackgroundType.Image || mediaProxy.backgroundType === Wallpaper.BackgroundType.VectorImage)
++        && String(currentItem.source) === String(modelImage)
++        && (currentItem.status === Image.Ready
++            || (currentItem.status === Image.Loading && currentItem === readyItem && readySignature === lockWallpaperSignature))
++    property bool reloadQueued: false
++
++    // TransientImage reports Loading while its window is unexposed, such as the
++    // desktop under the lock screen once frame callbacks stop. Its pixels do not
++    // change, so stay ready for the item and inputs that were last ready.
++    readonly property string lockWallpaperSignature: [String(modelImage), sourceSize.width, sourceSize.height, fillMode, configColor, blur].join("\n")
++    property Item readyItem: null
++    property string readySignature: ""
++    onLockWallpaperReadyChanged: {
++        if (lockWallpaperReady && currentItem.status === Image.Ready) {
++            readyItem = currentItem;
++            readySignature = lockWallpaperSignature;
++        }
++    }
++
+     /**
+      * Stores pending image here to avoid the default image overriding the true image.
+      *
+@@ -38,10 +59,15 @@ QQC2.StackView {
+     property Component animatedImageComponent
+     property Component dayNightComponent
+
+-    onFillModeChanged: Qt.callLater(loadImage);
+-    onModelImageChanged: Qt.callLater(loadImage);
+-    onConfigColorChanged: Qt.callLater(loadImage);
+-    onBlurChanged: Qt.callLater(loadImage);
++    onFillModeChanged: queueReload();
++    onModelImageChanged: queueReload();
++    onConfigColorChanged: queueReload();
++    onBlurChanged: queueReload();
++
++    function queueReload() {
++        reloadQueued = true;
++        Qt.callLater(loadImage);
++    }
+
+     function createBackgroundComponent() {
+         switch (mediaProxy.backgroundType) {
+@@ -74,6 +100,7 @@ QQC2.StackView {
+     }
+
+     function loadImage(skipAnimation) {
++        reloadQueued = true;
+         if (pendingImage) {
+             pendingImage.statusChanged.disconnect(replaceWhenLoaded);
+             pendingImage.destroy();
+@@ -113,6 +140,7 @@ QQC2.StackView {
+             return;
+         }
+
++        reloadQueued = false;
+         pendingImage.statusChanged.connect(replaceWhenLoaded);
+         replaceWhenLoaded();
+     }
+@@ -174,7 +202,10 @@ QQC2.StackView {
+
+         targetSize: view.sourceSize
+
+-        onActualSizeChanged: Qt.callLater(view.loadImageImmediately);
++        onActualSizeChanged: {
++            view.reloadQueued = true;
++            Qt.callLater(view.loadImageImmediately);
++        }
+         onColorSchemeChanged: view.loadImageImmediately();
+         onSourceFileUpdated: view.loadImageImmediately()
+     }
+diff --git a/wallpapers/image/imagepackage/contents/ui/main.qml b/wallpapers/image/imagepackage/contents/ui/main.qml
+index 14aac83..d4aea0d 100644
+--- a/wallpapers/image/imagepackage/contents/ui/main.qml
++++ b/wallpapers/image/imagepackage/contents/ui/main.qml
+@@ -14,6 +14,8 @@ import org.kde.plasma.plasmoid
+ WallpaperItem {
+     id: root
+ 
++    readonly property bool lockWallpaperReady: root.pluginName === "org.kde.image" && imageView.lockWallpaperReady
++
+     // used by WallpaperInterface for drag and drop
+     onOpenUrlRequested: (url) => {
+         if (root.pluginName === "org.kde.image") {
+diff --git a/wallpapers/image/plugin/autotests/tst_imagefrontend.cpp b/wallpapers/image/plugin/autotests/tst_imagefrontend.cpp
+index e3d549b..e6aac89 100644
+--- a/wallpapers/image/plugin/autotests/tst_imagefrontend.cpp
++++ b/wallpapers/image/plugin/autotests/tst_imagefrontend.cpp
+@@ -104,6 +104,7 @@ private Q_SLOTS:
+     void testLoadWallpaper_data();
+     void testLoadWallpaper();
+     void testReloadWallpaperOnScreenSizeChanged();
++    void testLockWallpaperReadyWhileUnexposed();
+
+     void testCustomAccentColorFromWallpaperMetaData();
+     void testSVGDarkLightVariant();
+@@ -320,6 +321,56 @@ void ImageFrontendTest::testReloadWallpaperOnScreenSizeChanged()
+     QCOMPARE(evaluate<QSizeF>(fourthItem, "sourceSize"), QSizeF(1920, 1080));
+ }
+
++void ImageFrontendTest::testLockWallpaperReadyWhileUnexposed()
++{
++    // An unexposed window (e.g. the desktop under the lock screen, whose frame
++    // callbacks stop) makes TransientImage report Loading without changing its
++    // pixels. That must not revoke the lock wallpaper; a real change must.
++    const QString singleImagePath = m_dataDir.absoluteFilePath(ImageBackendTestData::defaultImageFileName1);
++    QVERIFY(QFileInfo::exists(singleImagePath));
++    QVariantMap initialProperties;
++    initialProperties.insert(QStringLiteral("fillMode"), 2 /* PreserveAspectCrop */);
++    initialProperties.insert(QStringLiteral("configColor"), QStringLiteral("black"));
++    initialProperties.insert(QStringLiteral("blur"), false);
++    initialProperties.insert(QStringLiteral("source"), singleImagePath);
++    const QSize sourceSize(320, 240);
++    initialProperties.insert(QStringLiteral("sourceSize"), sourceSize);
++    initialProperties.insert(QStringLiteral("width"), sourceSize.width());
++    initialProperties.insert(QStringLiteral("height"), sourceSize.height());
++    initialProperties.insert(QStringLiteral("wallpaperInterface"), QVariant::fromValue(m_wallpaperInterface.data()));
++    m_view->setInitialProperties(initialProperties);
++
++    QByteArray errorMessage;
++    QVERIFY2(initView(m_view.data(), QUrl::fromLocalFile(QFINDTESTDATA("../../imagepackage/contents/ui/ImageStackView.qml")), &errorMessage),
++             errorMessage.constData());
++    m_view->show();
++    QVERIFY(QTest::qWaitForWindowExposed(m_view));
++    QQuickItem *rootObject = m_view->rootObject();
++    QVERIFY(rootObject);
++    QTRY_VERIFY(evaluate<bool>(rootObject, "lockWallpaperReady"));
++    auto *item = evaluate<QQuickItem *>(rootObject, "currentItem");
++    QVERIFY(item);
++
++    QSignalSpy readySpy(rootObject, SIGNAL(lockWallpaperReadyChanged()));
++    QSignalSpy statusSpy(item, SIGNAL(statusChanged()));
++    m_view->hide();
++    QTRY_VERIFY(!statusSpy.isEmpty());
++    QCOMPARE(evaluate<int>(item, "status"), 2 /* Loading */);
++    QVERIFY(evaluate<bool>(rootObject, "lockWallpaperReady"));
++
++    m_view->show();
++    QVERIFY(QTest::qWaitForWindowExposed(m_view));
++    QTRY_COMPARE(evaluate<int>(item, "status"), 1 /* Ready */);
++    QCOMPARE(evaluate<QQuickItem *>(rootObject, "currentItem"), item);
++    QVERIFY(evaluate<bool>(rootObject, "lockWallpaperReady"));
++    QCOMPARE(readySpy.count(), 0);
++
++    // A different size can render different pixels, so it still revokes.
++    evaluate<void>(rootObject, "sourceSize = Qt.size(640, 480);");
++    QVERIFY(!evaluate<bool>(rootObject, "lockWallpaperReady"));
++    QTRY_VERIFY(evaluate<bool>(rootObject, "lockWallpaperReady"));
++}
++
+ void ImageFrontendTest::testCustomAccentColorFromWallpaperMetaData()
+ {
+     auto changeTheme = [](Qt::ColorScheme scheme) {

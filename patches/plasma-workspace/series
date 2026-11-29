@@ -1,0 +1,8 @@
+plasma-workspace-6.8.3-wallpaper-readback.patch
+plasma-workspace-6.8.3-publish-lock-wallpaper.patch
+plasma-workspace-6.8.3-private-lock-wallpaper.patch
+plasma-workspace-6.8.3-desktop-wallpaper-grant-test.patch
+plasma-workspace-6.8.3-managed-wallpaper-grant.patch
+plasma-workspace-6.8.3-lock-wallpaper-retry.patch
+plasma-workspace-6.8.3-ksplash-after-wallpaper.patch
+plasma-workspace-6.8.3-clean-environment.patch

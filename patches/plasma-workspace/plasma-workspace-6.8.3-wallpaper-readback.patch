@@ -1,0 +1,140 @@
+diff --git a/shell/autotests/shelltest.cpp b/shell/autotests/shelltest.cpp
+index 557547b..334863e 100644
+--- a/shell/autotests/shelltest.cpp
++++ b/shell/autotests/shelltest.cpp
+@@ -8,6 +8,10 @@
+ 
+ #include <QDBusConnection>
+ #include <QDir>
++#include <QQmlComponent>
++#include <QQmlEngine>
++#include <QQuickItem>
++#include <QQuickItemGrabResult>
+ #include <QScreen>
+ #include <QSignalSpy>
+ #include <QStandardPaths>
+@@ -61,6 +65,7 @@ private Q_SLOTS:
+     void cleanup();
+ 
+     void testScreenInsertion();
++    void testWallpaperFrame();
+     void testPanelInsertion();
+     void testSecondScreenInsertion();
+     void testScreenRemovalBeforeAfterScreenOrderChanged();
+@@ -294,6 +299,55 @@ void ShellTest::testScreenInsertion()
+     QCOMPARE(qApp->screens()[1]->name(), name);
+ }
+ 
++void ShellTest::testWallpaperFrame()
++{
++    insertScreen(QRect(1920, 0, 800, 600), u"DP-1"_s);
++    setScreenOrder({u"WL-1"_s, u"DP-1"_s}, true);
++
++    const QColor blue(u"#245687"_s);
++    const QColor purple(u"#554179"_s);
++    QTemporaryDir assets;
++    QVERIFY(assets.isValid());
++    const QString imagePath = assets.filePath(u"wallpaper.png"_s);
++    QImage pattern(80, 60, QImage::Format_RGB32);
++    pattern.fill(purple);
++    for (int y = 0; y < pattern.height(); ++y) {
++        for (int x = 0; x < pattern.width() / 2; ++x) {
++            pattern.setPixelColor(x, y, blue);
++        }
++    }
++    QVERIFY(pattern.save(imagePath));
++
++    m_corona->setWallpaper(u"org.kde.color"_s, {{u"Color"_s, blue}}, 0);
++    m_corona->setWallpaper(u"org.kde.image"_s, {{u"Image"_s, QUrl::fromLocalFile(imagePath).toString()}}, 1);
++
++    for (int i = 0; i < 2; ++i) {
++        auto *view = m_corona->m_desktopViewForScreen[i];
++        QTRY_VERIFY(view->isExposed());
++        auto *wallpaper = qobject_cast<QQuickItem *>(view->containment()->property("wallpaperGraphicsObject").value<QObject *>());
++        QVERIFY(wallpaper);
++
++        // Put a pixel marker above the wallpaper in the real desktop scene.
++        QQmlComponent component(qmlEngine(wallpaper));
++        component.setData("import QtQuick; Rectangle { width: 80; height: 80; z: 1000; color: \"#ff0000\" }", QUrl());
++        QScopedPointer<QQuickItem> overlay(qobject_cast<QQuickItem *>(component.create()));
++        QVERIFY2(overlay, qPrintable(component.errorString()));
++        overlay->setParentItem(wallpaper->parentItem());
++        const QPoint left(20, 20);
++        const QPoint right(view->width() * 3 / 4, view->height() / 2);
++        const QColor expectedRight = i == 0 ? blue : purple;
++        QTRY_COMPARE(view->grabWindow().pixelColor(left), QColor(Qt::red));
++        QTRY_COMPARE(view->grabWindow().pixelColor(right), expectedRight);
++
++        QSharedPointer<QQuickItemGrabResult> frame;
++        QTRY_VERIFY(frame = view->grabWallpaperFrame());
++        QTRY_VERIFY(!frame->image().isNull());
++        QCOMPARE(frame->image().size(), view->size());
++        QCOMPARE(frame->image().pixelColor(left), blue);
++        QCOMPARE(frame->image().pixelColor(right), expectedRight);
++    }
++}
++
+ void ShellTest::testPanelInsertion()
+ {
+     resetScreen();
+diff --git a/shell/desktopview.cpp b/shell/desktopview.cpp
+index 271fe12..42a1e20 100644
+--- a/shell/desktopview.cpp
++++ b/shell/desktopview.cpp
+@@ -130,6 +130,25 @@ QScreen *DesktopView::screenToFollow() const
+     return m_screenToFollow;
+ }
+ 
++QSharedPointer<QQuickItemGrabResult> DesktopView::grabWallpaperFrame() const
++{
++    if (!containment() || !isExposed() || enteredEditMode()) {
++        return {};
++    }
++
++    auto *item = qobject_cast<QQuickItem *>(containment()->property("wallpaperGraphicsObject").value<QObject *>());
++    if (!item || !item->isVisible() || item->window() != this || item->property("loading").toBool()) {
++        return {};
++    }
++
++    // Skip incomplete geometry rather than stretching a wallpaper from the wrong viewport.
++    if (item->mapRectToItem(contentItem(), QRectF(QPointF(), item->size())) != QRectF(QPointF(), size())) {
++        return {};
++    }
++
++    return item->grabToImage(size());
++}
++
+ void DesktopView::adaptToScreen()
+ {
+     // This happens sometimes, when shutting down the process
+diff --git a/shell/desktopview.h b/shell/desktopview.h
+index a081bf5..b218763 100644
+--- a/shell/desktopview.h
++++ b/shell/desktopview.h
+@@ -12,6 +12,7 @@
+ #include <PlasmaQuick/ContainmentView>
+ #include <QFuture>
+ #include <QPointer>
++#include <QSharedPointer>
+ 
+ #include "config-workspace.h"
+ #include "panelview.h"
+@@ -21,6 +22,8 @@ namespace LayerShellQt
+ class Window;
+ }
+ 
++class QQuickItemGrabResult;
++
+ class DesktopView : public PlasmaQuick::ContainmentView
+ {
+     Q_OBJECT
+@@ -65,6 +68,9 @@ public:
+     void setScreenToFollow(QScreen *screen);
+     QScreen *screenToFollow() const;
+ 
++    // Development readback of the wallpaper subtree, not the composed desktop.
++    QSharedPointer<QQuickItemGrabResult> grabWallpaperFrame() const;
++
+     void adaptToScreen();
+     void showEvent(QShowEvent *) override;
+ 

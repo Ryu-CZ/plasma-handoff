@@ -1,0 +1,156 @@
+diff --git a/shell/shellcorona.cpp b/shell/shellcorona.cpp
+index cabd575..66eebde 100644
+--- a/shell/shellcorona.cpp
++++ b/shell/shellcorona.cpp
+@@ -67,7 +67,10 @@
+ #include "scripting/scriptengine.h"
+ #endif
+ 
++#include <QElapsedTimer>
++
+ #include <algorithm>
++#include <functional>
+ #include <chrono>
+ #include <ranges>
+ #include <tuple>
+@@ -1520,6 +1523,108 @@ void ShellCorona::addOutput(QScreen *screen)
+     Q_EMIT screenAdded(insertPosition);
+ }
+ 
++namespace
++{
++// Calls done() once every view has swapped two frames after its wallpaper
++// finished loading, or after five seconds.
++class DesktopPaintWatcher : public QObject
++{
++    Q_OBJECT
++public:
++    DesktopPaintWatcher(const QList<DesktopView *> &views, std::function<void()> done, QObject *parent)
++        : QObject(parent)
++        , m_done(std::move(done))
++    {
++        m_elapsed.start();
++        for (DesktopView *view : views) {
++            m_swapsNeeded.insert(view, -1);
++            connect(view, &QObject::destroyed, this, [this, view] {
++                settle(view);
++            });
++            connect(view, &QQuickWindow::frameSwapped, this, [this, view] {
++                auto it = m_swapsNeeded.find(view);
++                if (it != m_swapsNeeded.end() && *it > 0 && --*it == 0) {
++                    settle(view);
++                }
++            });
++            if (auto *containment = view->containment()) {
++                connect(containment, &Plasma::Containment::wallpaperGraphicsObjectChanged, this, &DesktopPaintWatcher::recheck);
++            }
++        }
++        QTimer::singleShot(5000, this, [this] {
++            finish("timed out");
++        });
++        if (m_swapsNeeded.isEmpty()) {
++            QTimer::singleShot(0, this, [this] {
++                finish("no desktop");
++            });
++        }
++        recheck();
++    }
++
++private Q_SLOTS:
++    void recheck()
++    {
++        const auto views = m_swapsNeeded.keys();
++        for (DesktopView *view : views) {
++            QObject *wallpaper = wallpaperOf(view);
++            if (wallpaper && !m_watched.contains(wallpaper)) {
++                m_watched.insert(wallpaper);
++                connect(wallpaper, SIGNAL(isLoadingChanged()), this, SLOT(recheck()));
++                if (wallpaper->metaObject()->indexOfSignal("lockWallpaperReadyChanged()") >= 0) {
++                    connect(wallpaper, SIGNAL(lockWallpaperReadyChanged()), this, SLOT(recheck()));
++                }
++            }
++            auto it = m_swapsNeeded.find(view);
++            if (!wallpaperReady(wallpaper)) {
++                *it = -1;
++            } else if (*it < 0) {
++                // The first swap may be a frame that was already being rendered.
++                *it = 2;
++                view->requestUpdate();
++            }
++        }
++    }
++
++private:
++    static QObject *wallpaperOf(DesktopView *view)
++    {
++        return view->containment() ? view->containment()->property("wallpaperGraphicsObject").value<QObject *>() : nullptr;
++    }
++
++    static bool wallpaperReady(QObject *wallpaper)
++    {
++        if (!wallpaper || wallpaper->property("loading").toBool()) {
++            return false;
++        }
++        const QVariant ready = wallpaper->property("lockWallpaperReady");
++        return !ready.isValid() || ready.toBool();
++    }
++
++    void settle(DesktopView *view)
++    {
++        if (m_swapsNeeded.remove(view) && m_swapsNeeded.isEmpty()) {
++            finish("desktop painted");
++        }
++    }
++
++    void finish(const char *reason)
++    {
++        if (!m_done) {
++            return;
++        }
++        qCInfo(PLASMASHELL) << "Telling KSplash the desktop is ready:" << reason << "after" << m_elapsed.elapsed() << "ms";
++        std::exchange(m_done, nullptr)();
++        deleteLater();
++    }
++
++    std::function<void()> m_done;
++    QHash<DesktopView *, int> m_swapsNeeded;
++    QSet<QObject *> m_watched;
++    QElapsedTimer m_elapsed;
++};
++}
++
+ void ShellCorona::checkAllDesktopsUiReady()
+ {
+     const bool ready = std::ranges::all_of(std::as_const(m_desktopViewForScreen), [](const DesktopView *view) {
+@@ -1534,12 +1639,25 @@ void ShellCorona::checkAllDesktopsUiReady()
+     createWaitingPanels();
+ 
+     qCDebug(PLASMASHELL) << "Plasma Shell startup completed";
+-    QDBusMessage ksplashProgressMessage = QDBusMessage::createMethodCall(QStringLiteral("org.kde.KSplash"),
+-                                                                         QStringLiteral("/KSplash"),
+-                                                                         QStringLiteral("org.kde.KSplash"),
+-                                                                         QStringLiteral("setStage"));
+-    ksplashProgressMessage.setArguments(QList<QVariant>() << QStringLiteral("desktop"));
+-    QDBusConnection::sessionBus().asyncCall(ksplashProgressMessage);
++    const auto tellKSplash = [] {
++        QDBusMessage ksplashProgressMessage = QDBusMessage::createMethodCall(QStringLiteral("org.kde.KSplash"),
++                                                                             QStringLiteral("/KSplash"),
++                                                                             QStringLiteral("org.kde.KSplash"),
++                                                                             QStringLiteral("setStage"));
++        ksplashProgressMessage.setArguments(QList<QVariant>() << QStringLiteral("desktop"));
++        QDBusConnection::sessionBus().asyncCall(ksplashProgressMessage);
++    };
++    // KSplash closes on this stage. Wait until every desktop has presented
++    // its wallpaper, so the splash never uncovers a desktop that is still
++    // clearing to black. Send it only once: KSplash runs only at startup, and
++    // a later call (an output removed, as at logout) D-Bus-activates a waiter
++    // that delivers this stale stage to the next session's KSplash, closing
++    // it before that session's desktop is ready.
++    static bool startupStageSent = false;
++    if (!startupStageSent) {
++        startupStageSent = true;
++        new DesktopPaintWatcher(m_desktopViewForScreen.values(), tellKSplash, this);
++    }
+ 
+     m_waitingPanels.removeAll(nullptr);
+     if (!m_waitingPanels.isEmpty()) {

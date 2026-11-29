@@ -1,0 +1,168 @@
+diff --git a/shell/desktopview.cpp b/shell/desktopview.cpp
+index 42a1e20..8c5ebed 100644
+--- a/shell/desktopview.cpp
++++ b/shell/desktopview.cpp
+@@ -16,8 +16,11 @@
+ #include <QOpenGLShaderProgram>
+ #include <QQmlContext>
+ #include <QQmlEngine>
++#include <QQmlPropertyMap>
+ #include <QQuickItem>
++#include <QQuickItemGrabResult>
+ #include <QScreen>
++#include <QTimer>
+ 
+ #include <PlasmaQuick/AppletQuickItem>
+ 
+@@ -63,6 +66,23 @@ DesktopView::DesktopView(Plasma::Corona *corona, QScreen *targetScreen)
+ 
+     QObject::connect(corona, &Plasma::Corona::kPackageChanged, this, &DesktopView::coronaPackageChanged);
+ 
++    if (KWindowSystem::isPlatformWayland() && qEnvironmentVariableIntValue("PLASMA_EXPERIMENTAL_LOCK_WALLPAPER") == 1) {
++        m_lockWallpaperTimer = new QTimer(this);
++        m_lockWallpaperTimer->setSingleShot(true);
++        m_lockWallpaperTimer->setInterval(250);
++        connect(m_lockWallpaperTimer, &QTimer::timeout, this, &DesktopView::publishLockWallpaper);
++        connect(this, &ContainmentView::containmentChanged, this, &DesktopView::trackLockWallpaper);
++        connect(this, &DesktopView::screenToFollowChanged, this, &DesktopView::scheduleLockWallpaper);
++        connect(this, &DesktopView::geometryChanged, this, &DesktopView::scheduleLockWallpaper);
++        connect(this, &QWindow::visibleChanged, this, &DesktopView::scheduleLockWallpaper);
++        connect(corona, &Plasma::Corona::editModeChanged, this, &DesktopView::scheduleLockWallpaper);
++        connect(static_cast<ShellCorona *>(corona), &ShellCorona::wallpaperChanged, this, [this](uint screenNum) {
++            if (containment() && containment()->screen() == int(screenNum)) {
++                scheduleLockWallpaper();
++            }
++        });
++    }
++
+     auto *m_activityController = new KActivities::Controller(this);
+ 
+     QObject::connect(m_activityController, &KActivities::Controller::activityAdded, this, &DesktopView::candidateContainmentsChanged);
+@@ -84,7 +104,14 @@ DesktopView::DesktopView(Plasma::Corona *corona, QScreen *targetScreen)
+ #endif
+ }
+ 
+-DesktopView::~DesktopView() = default;
++DesktopView::~DesktopView()
++{
++    // The base view can detach the containment and emit wallpaper changes during teardown.
++    disconnect(m_wallpaperChangedConnection);
++    disconnect(m_wallpaperLoadingConnection);
++    disconnect(m_wallpaperConfigConnection);
++    m_lockWallpaperTimer = nullptr;
++}
+ 
+ void DesktopView::showEvent(QShowEvent *e)
+ {
+@@ -149,6 +176,75 @@ QSharedPointer<QQuickItemGrabResult> DesktopView::grabWallpaperFrame() const
+     return item->grabToImage(size());
+ }
+ 
++static void sendLockWallpaper(const QString &outputName, const QImage &frame)
++{
++    auto message = QDBusMessage::createMethodCall(u"org.kde.KWin"_s, u"/KWin"_s, u"org.kde.KWin"_s, u"setExperimentalLockWallpaper"_s);
++    const QByteArray pixels(reinterpret_cast<const char *>(frame.constBits()), frame.sizeInBytes());
++    message << outputName << frame.width() << frame.height() << pixels;
++    QDBusConnection::sessionBus().call(message, QDBus::NoBlock);
++}
++
++void DesktopView::trackLockWallpaper()
++{
++    if (!m_lockWallpaperTimer) {
++        return;
++    }
++
++    disconnect(m_wallpaperChangedConnection);
++    disconnect(m_wallpaperLoadingConnection);
++    disconnect(m_wallpaperConfigConnection);
++    if (auto *desktop = containment()) {
++        m_wallpaperChangedConnection = connect(desktop, &Plasma::Containment::wallpaperGraphicsObjectChanged, this, &DesktopView::trackLockWallpaper);
++        if (auto *wallpaper = desktop->property("wallpaperGraphicsObject").value<QObject *>()) {
++            m_wallpaperLoadingConnection = connect(wallpaper, SIGNAL(isLoadingChanged()), this, SLOT(scheduleLockWallpaper()));
++            if (auto *config = qobject_cast<QQmlPropertyMap *>(wallpaper->property("configuration").value<QObject *>())) {
++                m_wallpaperConfigConnection = connect(config, &QQmlPropertyMap::valueChanged, this, &DesktopView::scheduleLockWallpaper);
++            }
++        }
++    }
++    scheduleLockWallpaper();
++}
++
++void DesktopView::scheduleLockWallpaper()
++{
++    if (!m_lockWallpaperTimer) {
++        return;
++    }
++
++    m_pendingWallpaperFrame.reset();
++    if (!m_publishedWallpaperOutput.isEmpty()) {
++        sendLockWallpaper(std::exchange(m_publishedWallpaperOutput, {}), QImage());
++    }
++    m_lockWallpaperTimer->start();
++}
++
++void DesktopView::publishLockWallpaper()
++{
++    if (!screenToFollow() || !containment()) {
++        return;
++    }
++    const QString plugin = containment()->wallpaperPlugin();
++    if (plugin != u"org.kde.color" && plugin != u"org.kde.image") {
++        return;
++    }
++    m_pendingWallpaperFrame = grabWallpaperFrame();
++    if (!m_pendingWallpaperFrame) {
++        return;
++    }
++    const QPointer result(m_pendingWallpaperFrame.get());
++    connect(result, &QQuickItemGrabResult::ready, this, [this, result]() {
++        if (!result || result != m_pendingWallpaperFrame.get()) {
++            return;
++        }
++        const auto grab = std::exchange(m_pendingWallpaperFrame, {});
++        const QImage frame = grab->image().convertToFormat(QImage::Format_RGB32);
++        if (screenToFollow() && !frame.isNull() && frame.sizeInBytes() <= 40 * 1024 * 1024) {
++            m_publishedWallpaperOutput = screenToFollow()->name();
++            sendLockWallpaper(m_publishedWallpaperOutput, frame);
++        }
++    }, Qt::QueuedConnection);
++}
++
+ void DesktopView::adaptToScreen()
+ {
+     // This happens sometimes, when shutting down the process
+diff --git a/shell/desktopview.h b/shell/desktopview.h
+index b218763..71d9117 100644
+--- a/shell/desktopview.h
++++ b/shell/desktopview.h
+@@ -23,6 +23,7 @@ class Window;
+ }
+ 
+ class QQuickItemGrabResult;
++class QTimer;
+ 
+ class DesktopView : public PlasmaQuick::ContainmentView
+ {
+@@ -108,6 +109,7 @@ protected Q_SLOTS:
+ private Q_SLOTS:
+     void slotContainmentChanged();
+     void screenGeometryChanged();
++    void scheduleLockWallpaper();
+ 
+ Q_SIGNALS:
+     void stayBehindChanged();
+@@ -125,6 +127,15 @@ private:
+     void coronaPackageChanged(const KPackage::Package &package);
+     void setAccentColorFromWallpaper(const QColor &accentColor);
+     bool handleKRunnerTextInput(QKeyEvent *e);
++    void trackLockWallpaper();
++    void publishLockWallpaper();
++
++    QTimer *m_lockWallpaperTimer = nullptr;
++    QMetaObject::Connection m_wallpaperChangedConnection;
++    QMetaObject::Connection m_wallpaperLoadingConnection;
++    QMetaObject::Connection m_wallpaperConfigConnection;
++    QSharedPointer<QQuickItemGrabResult> m_pendingWallpaperFrame;
++    QString m_publishedWallpaperOutput;
+ 
+     std::optional<QColor> m_accentColor;
+     QPointer<PlasmaQuick::ConfigView> m_configView;

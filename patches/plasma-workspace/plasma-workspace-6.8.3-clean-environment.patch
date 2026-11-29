@@ -1,0 +1,166 @@
+diff --git a/shell/CMakeLists.txt b/shell/CMakeLists.txt
+index 5b0d063..ca4406e 100644
+--- a/shell/CMakeLists.txt
++++ b/shell/CMakeLists.txt
+@@ -66,6 +66,12 @@ kconfig_add_kcfg_files(plasma_shell_SRCS ../kcms/colors/colorssettings.kcfgc GEN
+ 
+ add_executable(plasmashell)
+ 
++# A staged build keeps its libraries in ../lib and its wallpaper QML in ../share.
++# The RPATH is passed to the linker directly: CMake's own build RPATH ends in an
++# empty entry, which makes the loader search the current directory.
++set_property(TARGET plasmashell PROPERTY SKIP_BUILD_RPATH ON)
++target_link_options(plasmashell PRIVATE "LINKER:-rpath,$ORIGIN:$ORIGIN/../lib")
++
+ ecm_add_qml_module(plasmashell
+     URI "org.kde.plasma.shell"
+     GENERATE_PLUGIN_SOURCE
+@@ -117,7 +123,7 @@ qt6_generate_wayland_protocol_client_sources(lockwallpaperconnection PRIVATE_COD
+     ${CMAKE_CURRENT_SOURCE_DIR}/kwin-lock-wallpaper-v1.xml)
+ target_link_libraries(plasmashell PRIVATE lockwallpaperconnection)
+ 
+-target_sources(plasmashell PRIVATE ${plasma_shell_SRCS})
++target_sources(plasmashell PRIVATE ${plasma_shell_SRCS} wallpaperredirect.cpp wallpaperredirect.h)
+ 
+ target_link_libraries(plasmashell PRIVATE
+  KF6::ConfigCore # Activate KRunner on the desktop
+diff --git a/shell/main.cpp b/shell/main.cpp
+index d60017b..cd46d90 100644
+--- a/shell/main.cpp
++++ b/shell/main.cpp
+@@ -11,6 +11,7 @@
+ #include "lockwallpaperconnection.h"
+ #include "shellcorona.h"
+ #include "softwarerendernotifier.h"
++#include "wallpaperredirect.h"
+ #ifdef WITH_KUSERFEEDBACKCORE
+ #include "userfeedback.h"
+ #endif
+@@ -36,6 +37,8 @@
+ #include <KLocalizedString>
+ #include <KSignalHandler>
+ 
++#include <PlasmaQuick/PlasmaQuick>
++
+ #include <csignal>
+ 
+ #if __has_include(<malloc.h>)
+@@ -149,6 +152,16 @@ int main(int argc, char *argv[])
+ 
+     bool replace = false;
+ 
++    // The interceptor lives as long as the process. The engine is declared before
++    // the corona, so that it stays the shared one for the corona's whole life.
++    static const auto wallpaperRedirect = WallpaperRedirect::create(QCoreApplication::applicationDirPath());
++    std::shared_ptr<QQmlEngine> redirectedEngine;
++    if (wallpaperRedirect) {
++        redirectedEngine = PlasmaQuick::globalEngine();
++        redirectedEngine->addUrlInterceptor(wallpaperRedirect.get());
++        qCInfo(PLASMASHELL) << "Image wallpaper QML is loaded from" << wallpaperRedirect->target();
++    }
++
+     ShellCorona corona;
+     {
+         QCommandLineParser cliOptions;
+@@ -236,6 +249,8 @@ int main(int argc, char *argv[])
+     if (!inheritedWaylandSocket && wallpaperFd < 0 && testGrantSocket < 0 && !testDesktopConnection) {
+         LockWallpaperConnection::instance()->startManagedDesktopConnection();
+     }
++    // Read only above. Programs started from the desktop must not inherit it.
++    qunsetenv("PLASMA_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER");
+ 
+     corona.init();
+     SoftwareRendererNotifier::notifyIfRelevant();
+diff --git a/shell/wallpaperredirect.cpp b/shell/wallpaperredirect.cpp
+new file mode 100644
+index 0000000..df58b6a
+--- /dev/null
++++ b/shell/wallpaperredirect.cpp
+@@ -0,0 +1,50 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "wallpaperredirect.h"
++
++#include <QDir>
++#include <QFileInfo>
++#include <QUrl>
++
++using namespace Qt::StringLiterals;
++
++static const QLatin1StringView s_ui("/plasma/wallpapers/org.kde.image/contents/ui");
++
++std::unique_ptr<WallpaperRedirect> WallpaperRedirect::create(const QString &applicationDir)
++{
++    const QString target = QDir::cleanPath(applicationDir + "/../share"_L1 + s_ui);
++    if (!QFileInfo::exists(target + "/main.qml"_L1)) {
++        return nullptr;
++    }
++    return std::unique_ptr<WallpaperRedirect>(new WallpaperRedirect(target));
++}
++
++WallpaperRedirect::WallpaperRedirect(const QString &target)
++    : m_target(target)
++{
++}
++
++QString WallpaperRedirect::target() const
++{
++    return m_target;
++}
++
++QUrl WallpaperRedirect::intercept(const QUrl &url, DataType type)
++{
++    Q_UNUSED(type)
++    if (!url.isLocalFile()) {
++        return url;
++    }
++    const QString path = url.toLocalFile();
++    for (const QLatin1StringView prefix : {"/usr/share"_L1, "/usr/local/share"_L1}) {
++        const QString installed = prefix + s_ui;
++        if (path == installed || path.startsWith(installed + u'/')) {
++            QUrl redirected = url;
++            redirected.setPath(m_target + QStringView(path).mid(installed.size()));
++            return redirected;
++        }
++    }
++    return url;
++}
+diff --git a/shell/wallpaperredirect.h b/shell/wallpaperredirect.h
+new file mode 100644
+index 0000000..6fccfa4
+--- /dev/null
++++ b/shell/wallpaperredirect.h
+@@ -0,0 +1,31 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QQmlAbstractUrlInterceptor>
++#include <QString>
++
++#include <memory>
++
++/**
++ * Loads the image wallpaper QML of this build in place of the installed one,
++ * without XDG_DATA_DIRS. Active only when the build ships
++ * ../share/plasma/wallpapers/org.kde.image next to the executable's directory.
++ * A copy in the user's own data directory still wins.
++ */
++class WallpaperRedirect : public QQmlAbstractUrlInterceptor
++{
++public:
++    static std::unique_ptr<WallpaperRedirect> create(const QString &applicationDir);
++
++    QString target() const;
++    QUrl intercept(const QUrl &url, DataType type) override;
++
++private:
++    explicit WallpaperRedirect(const QString &target);
++
++    // Set once in the constructor: intercept() is called from several threads.
++    const QString m_target;
++};

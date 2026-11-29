@@ -1,0 +1,56 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 24dc397..14e8049 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -422,6 +422,13 @@ ecm_qt_declare_logging_category(kwin
+ 
+ add_executable(kwin_wayland main_wayland.cpp)
+ 
++# A staged build keeps its libraries in ../lib. DT_RPATH rather than DT_RUNPATH,
++# so that it also applies to libkwin's own dependency on libKScreenLocker. Passed
++# to the linker directly: CMake's own build RPATH ends in an empty entry, which
++# makes the loader search the current directory.
++set_property(TARGET kwin_wayland PROPERTY SKIP_BUILD_RPATH ON)
++target_link_options(kwin_wayland PRIVATE "LINKER:--disable-new-dtags" "LINKER:-rpath,$ORIGIN:$ORIGIN/../lib")
++
+ if(TARGET PkgConfig::libsystemd)
+     ecm_qt_declare_logging_category(kwin_wayland
+         HEADER watchdoglogging.h
+diff --git a/src/helpers/wayland_wrapper/kwin_wrapper.cpp b/src/helpers/wayland_wrapper/kwin_wrapper.cpp
+index bbd2a3c..877580d 100644
+--- a/src/helpers/wayland_wrapper/kwin_wrapper.cpp
++++ b/src/helpers/wayland_wrapper/kwin_wrapper.cpp
+@@ -109,7 +109,9 @@ KWinWrapper::~KWinWrapper()
+ 
+ void KWinWrapper::run()
+ {
+-    m_kwinProcess->setProgram("kwin_wayland");
++    // Start the kwin_wayland that sits next to this wrapper. A staged build then
++    // needs no PATH entry, which every program of the session would inherit.
++    m_kwinProcess->setProgram(QCoreApplication::applicationDirPath() + QLatin1String("/kwin_wayland"));
+ 
+     QStringList args;
+ 
+diff --git a/src/main_wayland.cpp b/src/main_wayland.cpp
+index 3f7ef26..c046313 100644
+--- a/src/main_wayland.cpp
++++ b/src/main_wayland.cpp
+@@ -156,6 +156,18 @@ void ApplicationWayland::performStartup()
+     compositor->createRenderer();
+     createWorkspace();
+     createScene();
++
++    // The session flags have been read, and the lock screen greeter already has its
++    // copy of the environment. Programs started from here on must not inherit them.
++    QProcessEnvironment startupEnvironment = processStartupEnvironment();
++    for (const char *name : {"KWIN_EXPERIMENTAL_MANAGED_LOCK_WALLPAPER",
++                             "KSCREENLOCKER_EXPERIMENTAL_WALLPAPER_UNDERLAY",
++                             "KWIN_LOGIN_VM_WALLPAPER"}) {
++        qunsetenv(name);
++        startupEnvironment.remove(QString::fromLatin1(name));
++    }
++    setProcessStartupEnvironment(startupEnvironment);
++
+     createPlugins();
+ 
+     compositor->start();

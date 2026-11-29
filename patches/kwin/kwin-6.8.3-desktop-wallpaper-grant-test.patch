@@ -1,0 +1,423 @@
+diff --git a/autotests/integration/lockscreen.cpp b/autotests/integration/lockscreen.cpp
+index 5bc6b64..bb44dbd 100644
+--- a/autotests/integration/lockscreen.cpp
++++ b/autotests/integration/lockscreen.cpp
+@@ -48,6 +48,9 @@
+ #include <QDBusConnectionInterface>
+ #include <QDBusMessage>
+ #include <QDBusReply>
++#include <QPointer>
++
++#include "wayland/clientconnection.h"
+ #include <QDir>
+ #include <QProcess>
+ #include <QTemporaryDir>
+@@ -808,7 +811,8 @@ void LockScreenTest::testPlasmaWallpaperProducer()
+
+     const QByteArray scenario = qgetenv("LOCK_TEST_PRIVATE_SCENARIO");
+     const bool lateGrant = scenario == "late-grant";
+-    QVERIFY(lateGrant || scenario == "handoff" || scenario == "mixed-scale" || scenario == "revoke" || scenario == "disconnect");
++    const bool desktopGrant = scenario == "desktop-grant";
++    QVERIFY(lateGrant || desktopGrant || scenario == "handoff" || scenario == "mixed-scale" || scenario == "revoke" || scenario == "disconnect");
+     if (scenario == "mixed-scale") {
+         QCOMPARE(outputs[0]->scale(), 1.0);
+         QCOMPARE(outputs[1]->scale(), 1.5);
+@@ -816,9 +820,16 @@ void LockScreenTest::testPlasmaWallpaperProducer()
+     }
+
+     QProcess shell;
++    QList<QPointer<ClientConnection>> accepted;
++    const auto observer = connect(server->display(), &Display::clientConnected, this, [&](ClientConnection *client) {
++        if (desktopGrant) {
++            accepted.append(client);
++        }
++    });
+     const auto restore = qScopeGuard([&] {
+         dispatch->setEnabled(true);
+         disconnect(flush);
++        disconnect(observer);
+         if (shell.state() != QProcess::NotRunning) {
+             shell.kill();
+             shell.waitForFinished();
+@@ -835,8 +846,8 @@ void LockScreenTest::testPlasmaWallpaperProducer()
+     if (lateGrant) {
+         QVERIFY(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, grantSockets) == 0);
+     }
+-    const int fd = lateGrant ? grantSockets[1] : server->createLockWallpaperConnection(scene);
+-    QVERIFY(fd >= 0);
++    const int fd = desktopGrant ? -1 : lateGrant ? grantSockets[1] : server->createLockWallpaperConnection(scene);
++    QVERIFY(desktopGrant || fd >= 0);
+     auto env = QProcessEnvironment::systemEnvironment();
+     env.remove(QStringLiteral("PLASMA_EXPERIMENTAL_LOCK_WALLPAPER"));
+     env.remove(QStringLiteral("WAYLAND_SOCKET"));
+@@ -844,18 +855,25 @@ void LockScreenTest::testPlasmaWallpaperProducer()
+     env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("wayland"));
+     env.remove(QStringLiteral("PLASMA_PRIVATE_LOCK_WALLPAPER_FD"));
+     env.remove(QStringLiteral("PLASMA_TEST_LOCK_WALLPAPER_GRANT_SOCKET"));
+-    env.insert(lateGrant ? QStringLiteral("PLASMA_TEST_LOCK_WALLPAPER_GRANT_SOCKET") : QStringLiteral("PLASMA_PRIVATE_LOCK_WALLPAPER_FD"),
+-               QString::number(fd));
++    env.remove(QStringLiteral("PLASMA_TEST_LOCK_WALLPAPER_DESKTOP_CONNECTION"));
++    if (desktopGrant) {
++        env.insert(QStringLiteral("PLASMA_TEST_LOCK_WALLPAPER_DESKTOP_CONNECTION"), QStringLiteral("1"));
++    } else {
++        env.insert(lateGrant ? QStringLiteral("PLASMA_TEST_LOCK_WALLPAPER_GRANT_SOCKET") : QStringLiteral("PLASMA_PRIVATE_LOCK_WALLPAPER_FD"),
++                   QString::number(fd));
++    }
+     shell.setProcessEnvironment(env);
+     shell.setChildProcessModifier([&shell, fd] {
+-        if (fcntl(fd, F_SETFD, 0) < 0) {
++        if (fd >= 0 && fcntl(fd, F_SETFD, 0) < 0) {
+             shell.failChildProcessModifier("enable private wallpaper fd inheritance", errno);
+         }
+     });
+     shell.setProcessChannelMode(QProcess::ForwardedChannels);
+     shell.start(shellPath, {QStringLiteral("--no-respawn")});
+     const bool started = shell.waitForStarted();
+-    close(fd);
++    if (fd >= 0) {
++        close(fd);
++    }
+     grantSockets[1] = -1;
+     QVERIFY2(started, qPrintable(shell.errorString()));
+
+@@ -863,7 +881,7 @@ void LockScreenTest::testPlasmaWallpaperProducer()
+         const auto image = scene->cachedLockWallpaper(outputs[index]);
+         return image.isNull() ? QColor() : image.pixelColor(10, 10);
+     };
+-    if (lateGrant) {
++    if (lateGrant || desktopGrant) {
+         QDBusConnectionInterface *bus = QDBusConnection::sessionBus().interface();
+         QTRY_VERIFY(bus->isServiceRegistered(QStringLiteral("org.kde.plasmashell")).value());
+         QTRY_VERIFY(outputPixel(outputs[0]) != QColor(Qt::black));
+@@ -897,11 +915,13 @@ void LockScreenTest::testPlasmaWallpaperProducer()
+         }
+         QVERIFY(setWallpaper(plugin, config, i));
+     }
+-    if (lateGrant) {
++    if (lateGrant || desktopGrant) {
+         QTRY_COMPARE(outputPixel(outputs[0]), expected[0]);
+         QTRY_COMPARE(outputPixel(outputs[1]), expected[1]);
+         QVERIFY(!framePixel(0).isValid());
+         QVERIFY(!framePixel(1).isValid());
++    }
++    if (lateGrant) {
+         const int endpoint = server->createLockWallpaperConnection(scene);
+         QVERIFY(endpoint >= 0);
+         const auto closeEndpoint = qScopeGuard([&] { close(endpoint); });
+@@ -920,6 +940,51 @@ void LockScreenTest::testPlasmaWallpaperProducer()
+         std::memcpy(CMSG_DATA(header), &endpoint, sizeof(endpoint));
+         QCOMPARE(sendmsg(grantSockets[0], &message, MSG_NOSIGNAL), 1);
+     }
++    if (desktopGrant) {
++        QPointer<ClientConnection> owner;
++        for (const auto &candidate : accepted) {
++            if (candidate && candidate->processId() == shell.processId()) {
++                QVERIFY(!owner);
++                owner = candidate;
++            }
++        }
++        QVERIFY(owner);
++        // Keep a bound object from a retired grant on another normal connection.
++        const auto socketName = server->socketName().toLocal8Bit();
++        auto *fixtureDisplay = wl_display_connect(socketName.constData());
++        QVERIFY(fixtureDisplay);
++        LockWallpaperFixture stale(fixtureDisplay);
++        const auto oldClientCount = accepted.size();
++        QVERIFY(stale.sync());
++        QCOMPARE(accepted.size(), oldClientCount + 1);
++        QCOMPARE(stale.global, 0);
++        QVERIFY(server->publishLockWallpaperProducer(scene, accepted.constLast()));
++        QVERIFY(stale.sync());
++        QVERIFY(stale.sync());
++        QVERIFY(stale.producer);
++        const auto output = stale.outputs.value(outputs[0]->name());
++        QCOMPARE(output.size, outputs[0]->pixelSize());
++        LockWallpaperFixture::Buffer oldFrame;
++        QVERIFY(oldFrame.create(stale.shm, output.size, Qt::yellow, WL_SHM_FORMAT_XRGB8888));
++        server->retireLockWallpaperProducer();
++        QVERIFY(server->publishLockWallpaperProducer(scene, owner));
++        QTRY_COMPARE(framePixel(0), expected[0]);
++        QTRY_COMPARE(framePixel(1), expected[1]);
++        stale.invalidate(output, 1);
++        stale.submit(output, 1, oldFrame);
++        QVERIFY(stale.sync());
++        QCOMPARE(framePixel(0), expected[0]);
++        server->retireLockWallpaperProducer();
++        QVERIFY(!server->isLockWallpaperProducer(owner));
++        QVERIFY(!framePixel(0).isValid());
++        QVERIFY(!framePixel(1).isValid());
++        // The same desktop connection stays usable after withdrawal.
++        QVERIFY(owner);
++        QVERIFY(Test::waylandSync());
++        QCOMPARE(outputPixel(outputs[0]), expected[0]);
++        QCOMPARE(outputPixel(outputs[1]), expected[1]);
++        QVERIFY(server->publishLockWallpaperProducer(scene, owner));
++    }
+     QTRY_COMPARE(framePixel(0), expected[0]);
+     QTRY_COMPARE(framePixel(1), expected[1]);
+
+@@ -991,7 +1056,7 @@ void LockScreenTest::testPlasmaWallpaperProducer()
+         }
+         QVERIFY(server->isScreenLocked());
+     };
+-    if (lateGrant || scenario == "handoff" || scenario == "mixed-scale") {
++    if (lateGrant || desktopGrant || scenario == "handoff" || scenario == "mixed-scale") {
+         checkLock(expected[0], expected[1], true);
+         return;
+     }
+diff --git a/src/lockwallpaperproducer.cpp b/src/lockwallpaperproducer.cpp
+index 1445f1d..6c266e8 100644
+--- a/src/lockwallpaperproducer.cpp
++++ b/src/lockwallpaperproducer.cpp
+@@ -16,12 +16,20 @@
+ namespace KWin
+ {
+
+-LockWallpaperProducer::LockWallpaperProducer(Display *display, WorkspaceScene *scene)
+-    : QtWaylandServer::kwin_lock_wallpaper_v1(*display, 1)
+-    , m_scene(scene)
++LockWallpaperProducer::LockWallpaperProducer(WorkspaceScene *scene, ClientConnection *owner)
++    : m_scene(scene)
++    , m_owner(owner)
++    , m_initialOwner(owner)
+ {
+     connect(workspace(), &Workspace::outputsChanged, this, &LockWallpaperProducer::refreshOutputs);
+     connect(workspace(), &Workspace::outputRemoved, this, &LockWallpaperProducer::removeOutput);
++    connect(owner, &ClientConnection::aboutToBeDestroyed, this, &LockWallpaperProducer::retire);
++    refreshOutputs();
++}
++
++void LockWallpaperProducer::publish(Display *display)
++{
++    init(*display, 1);
+ }
+
+ bool LockWallpaperProducer::isOwner(const ClientConnection *client) const
+@@ -34,26 +42,46 @@ bool LockWallpaperProducer::hasOwner() const
+     return m_owner;
+ }
+
+-void LockWallpaperProducer::setOwner(ClientConnection *client)
++bool LockWallpaperProducer::wasOfferedTo(const wl_global *global, const ClientConnection *client)
+ {
+-    Q_ASSERT(!m_owner);
+-    m_owner = client;
+-    m_nextToken = 0;
+-    refreshOutputs();
+-    connect(client, &ClientConnection::aboutToBeDestroyed, this, [this] {
+-        m_owner = nullptr;
+-        m_resource = nullptr;
+-        if (m_scene) {
+-            for (const auto &[token, state] : m_outputs) {
+-                m_scene->setLockWallpaper(state.output, {});
+-            }
++    // The filter also runs on binds. Let the original client complete an in-flight
++    // bind to its withdrawn global, but the retired resource has no authority.
++    const auto *protocol = static_cast<QtWaylandServer::kwin_lock_wallpaper_v1 *>(wl_global_get_user_data(global));
++    const auto *producer = static_cast<const LockWallpaperProducer *>(protocol);
++    return client && producer->m_initialOwner == client;
++}
++
++bool LockWallpaperProducer::canCollect() const
++{
++    return m_withdrawn || !m_initialOwner;
++}
++
++void LockWallpaperProducer::kwin_lock_wallpaper_v1_destroy_global()
++{
++    m_withdrawn = true;
++}
++
++void LockWallpaperProducer::retire()
++{
++    if (!m_owner) {
++        return;
++    }
++    m_owner = nullptr;
++    m_resource = nullptr;
++    if (m_scene) {
++        for (const auto &[token, state] : m_outputs) {
++            m_scene->setLockWallpaper(state.output, {});
+         }
+-        m_outputs.clear();
+-    });
++    }
++    m_outputs.clear();
++    globalRemove();
+ }
+
+ void LockWallpaperProducer::kwin_lock_wallpaper_v1_bind_resource(Resource *resource)
+ {
++    if (!m_owner) {
++        return; // A bind already in flight at withdrawal has no authority.
++    }
+     if (!isOwner(ClientConnection::get(resource->client())) || m_resource) {
+         wl_resource_post_error(resource->handle, 0, "unavailable wallpaper producer");
+         return;
+diff --git a/src/lockwallpaperproducer.h b/src/lockwallpaperproducer.h
+index 3138540..159df24 100644
+--- a/src/lockwallpaperproducer.h
++++ b/src/lockwallpaperproducer.h
+@@ -19,12 +19,16 @@ class WorkspaceScene;
+ class LockWallpaperProducer final : public QObject, public QtWaylandServer::kwin_lock_wallpaper_v1
+ {
+ public:
+-    LockWallpaperProducer(Display *display, WorkspaceScene *scene);
++    LockWallpaperProducer(WorkspaceScene *scene, ClientConnection *owner);
++    void publish(Display *display);
++    void retire();
+     bool isOwner(const ClientConnection *client) const;
+     bool hasOwner() const;
+-    void setOwner(ClientConnection *client);
++    bool canCollect() const;
++    static bool wasOfferedTo(const wl_global *global, const ClientConnection *client);
+
+ private:
++    void kwin_lock_wallpaper_v1_destroy_global() override;
+     void kwin_lock_wallpaper_v1_bind_resource(Resource *resource) override;
+     void kwin_lock_wallpaper_v1_destroy_resource(Resource *resource) override;
+     void kwin_lock_wallpaper_v1_submit(Resource *resource, uint32_t token, uint32_t generation, uint32_t revision, wl_resource *buffer) override;
+@@ -47,6 +51,8 @@ private:
+
+     QPointer<WorkspaceScene> m_scene;
+     QPointer<ClientConnection> m_owner;
++    QPointer<ClientConnection> m_initialOwner;
++    bool m_withdrawn = false;
+     Resource *m_resource = nullptr;
+     uint32_t m_nextToken = 0;
+     std::unordered_map<uint32_t, OutputState> m_outputs;
+diff --git a/src/wayland/filtered_display.cpp b/src/wayland/filtered_display.cpp
+index c3df5d4..77a4490 100644
+--- a/src/wayland/filtered_display.cpp
++++ b/src/wayland/filtered_display.cpp
+@@ -26,7 +26,7 @@ public:
+         auto clientConnection = ClientConnection::get(const_cast<wl_client *>(client));
+         auto interface = wl_global_get_interface(global);
+         auto name = QByteArray::fromRawData(interface->name, strlen(interface->name));
+-        return t->q->allowInterface(clientConnection, name);
++        return t->q->allowGlobal(clientConnection, global, name);
+     }
+ };
+
+@@ -51,6 +51,11 @@ FilteredDisplay::~FilteredDisplay()
+ {
+ }
+
++bool FilteredDisplay::allowGlobal(ClientConnection *client, const wl_global *, const QByteArray &interfaceName)
++{
++    return allowInterface(client, interfaceName);
++}
++
+ }
+
+ #include "moc_filtered_display.cpp"
+diff --git a/src/wayland/filtered_display.h b/src/wayland/filtered_display.h
+index 56cbf32..d375812 100644
+--- a/src/wayland/filtered_display.h
++++ b/src/wayland/filtered_display.h
+@@ -8,6 +8,8 @@
+
+ #include "display.h"
+
++struct wl_global;
++
+ namespace KWin
+ {
+
+@@ -35,6 +37,7 @@ public:
+      * @return true if the client should be able to access the global with the following interfaceName
+      */
+     virtual bool allowInterface(ClientConnection *client, const QByteArray &interfaceName) = 0;
++    virtual bool allowGlobal(ClientConnection *client, const wl_global *global, const QByteArray &interfaceName);
+
+ private:
+     std::unique_ptr<FilteredDisplayPrivate> d;
+diff --git a/src/wayland_server.cpp b/src/wayland_server.cpp
+index ad0c6fa..00b8714 100644
+--- a/src/wayland_server.cpp
++++ b/src/wayland_server.cpp
+@@ -147,11 +147,16 @@ public:
+         QByteArrayLiteral("xwayland_shell_v1"),
+     };
+
+-    bool allowInterface(ClientConnection *client, const QByteArray &interfaceName) override
++    bool allowGlobal(ClientConnection *client, const wl_global *global, const QByteArray &interfaceName) override
+     {
+         if (interfaceName == "kwin_lock_wallpaper_v1") {
+-            return waylandServer()->isLockWallpaperProducer(client);
++            return LockWallpaperProducer::wasOfferedTo(global, client);
+         }
++        return allowInterface(client, interfaceName);
++    }
++
++    bool allowInterface(ClientConnection *client, const QByteArray &interfaceName) override
++    {
+         if (client != waylandServer()->xWaylandConnection() && xwaylandInterfaces.contains(interfaceName)) {
+             return false;
+         }
+@@ -691,13 +696,41 @@ int WaylandServer::createLockWallpaperConnection(WorkspaceScene *scene)
+     if (!socket.connection) {
+         return -1;
+     }
+-    if (!m_lockWallpaperProducer) {
+-        m_lockWallpaperProducer = std::make_unique<LockWallpaperProducer>(m_display, scene);
++    if (!publishLockWallpaperProducer(scene, socket.connection)) {
++        socket.connection->destroy();
++        close(socket.fd);
++        return -1;
+     }
+-    m_lockWallpaperProducer->setOwner(socket.connection);
+     return socket.fd;
+ }
+
++bool WaylandServer::publishLockWallpaperProducer(WorkspaceScene *scene, ClientConnection *owner)
++{
++    if (!scene || !owner || !qEnvironmentVariableIsEmpty("KWIN_EXPERIMENTAL_LOCK_WALLPAPER_SHELL")
++        || (m_lockWallpaperProducer && m_lockWallpaperProducer->hasOwner())) {
++        return false;
++    }
++    retireLockWallpaperProducer();
++    std::erase_if(m_retiredLockWallpaperProducers, [](const auto &producer) {
++        return producer->canCollect();
++    });
++    if (m_retiredLockWallpaperProducers.size() >= 16) {
++        return false;
++    }
++    m_lockWallpaperProducer = std::make_unique<LockWallpaperProducer>(scene, owner);
++    m_lockWallpaperProducer->publish(m_display);
++    return true;
++}
++
++void WaylandServer::retireLockWallpaperProducer()
++{
++    if (m_lockWallpaperProducer) {
++        m_lockWallpaperProducer->retire();
++        // Keep withdrawn globals alive for binds already in flight.
++        m_retiredLockWallpaperProducers.push_back(std::move(m_lockWallpaperProducer));
++    }
++}
++
+ int WaylandServer::createScreenLockerConnection()
+ {
+     const auto socket = createConnection();
+diff --git a/src/wayland_server.h b/src/wayland_server.h
+index 137be51..1fd1b23 100644
+--- a/src/wayland_server.h
++++ b/src/wayland_server.h
+@@ -213,6 +213,8 @@ public:
+      */
+     SocketPairConnection createConnection();
+     int createLockWallpaperConnection(WorkspaceScene *scene);
++    bool publishLockWallpaperProducer(WorkspaceScene *scene, ClientConnection *owner);
++    void retireLockWallpaperProducer();
+     bool isLockWallpaperProducer(const ClientConnection *client) const;
+
+     /**
+@@ -275,6 +277,7 @@ private:
+     QPointer<ClientConnection> m_inputMethodServerConnection;
+     QPointer<ClientConnection> m_screenLockerClientConnection;
+     std::unique_ptr<LockWallpaperProducer> m_lockWallpaperProducer;
++    std::vector<std::unique_ptr<LockWallpaperProducer>> m_retiredLockWallpaperProducers;
+     XdgForeignV2Interface *m_XdgForeign = nullptr;
+     XdgActivationV1Integration *m_xdgActivationIntegration = nullptr;
+ #if KWIN_BUILD_X11

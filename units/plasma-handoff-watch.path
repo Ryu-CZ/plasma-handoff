@@ -1,0 +1,11 @@
+# Starts the maint run when pacman changes the local package database.
+# The run waits until the update has finished (no db.lck for 60 s).
+[Unit]
+Description=Watch for package updates that affect the patched Plasma build
+
+[Path]
+PathChanged=/var/lib/pacman/local
+Unit=plasma-handoff-maint.service
+
+[Install]
+WantedBy=default.target
