@@ -1,0 +1,3 @@
+d /var/lib/plasma-handoff        0755 root root -
+d /var/lib/plasma-handoff/builds 0755 root root -
+d /etc/plasma-handoff            0755 root root -

@@ -4,7 +4,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 tool=$repo/bin/plasma-handoff
 guard=$repo/bin/guard
-helper=$repo/config/system-publish.py
+helper=$repo/lib/publish.py
 export PLASMA_HANDOFF_MODE=system PH_TEST=1 PH_ROOT_UID=$(id -u) PH_NO_NICE=1
 unset PH_HOOKS PLASMA_HANDOFF_DATA
 
@@ -389,5 +389,88 @@ rm "$W/cache/state/failed/"*
 PH_NO_NICE=1 ph build >/dev/null
 expect_not_contains "$(cat "$W/priority")" 'priority=idle'
 expect_contains "$(cat "$W/priority")" 'cmake --build'
+
+t packaged-symlink
+setup installed
+app=$PH_STOCK_PREFIX/usr/lib/plasma-handoff
+mkdir -p "$app"
+install -m755 "$tool" "$guard" "$app/"
+install -m644 "$helper" "$app/publish.py"
+cp -a "$repo/config" "$app/"
+symlink=$PH_STOCK_PREFIX/usr/bin/plasma-handoff
+ln -s ../lib/plasma-handoff/plasma-handoff "$symlink"
+new_stage packaged
+manifest
+packaged() {
+    env -u PLASMA_HANDOFF_MODE -u PH_HOOKS PATH="$W/bin:$PATH" FAKE_UID=0 "$symlink" "$@" 2>&1
+}
+expect_contains "$(packaged publish)" 'published packaged'
+expect_eq "$(current)" builds/packaged
+expect_contains "$(packaged status)" 'enabled: no'
+expect_contains "$(packaged status)" 'stock: system handoff is disabled'
+expect_contains "$(env -u PLASMA_HANDOFF_MODE PH_GUARD_DRY_RUN=1 "$app/guard" kwin)" 'stock: system handoff is disabled'
+expect_eq "$(packaged build)" ''
+expect_eq "$(tail -n 1 "$W/systemctl.log")" 'start plasma-handoff-build.service'
+
+setup_deps() {
+    setup "$1"
+    export PH_HOOKS=$W/hooks PH_NO_NICE=1
+    cat >"$W/hooks" <<'EOF'
+step_sources() { :; }
+step_wallpaper_data() { :; }
+step_tests() { :; }
+step_stage() { fail 'fixture reached staging' retry; }
+EOF
+    cat >"$W/bin/cmake" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$FAKE_WORLD/cmake.log"
+EOF
+    chmod +x "$W/bin/cmake"
+}
+
+t missing-deps
+setup_deps missing-deps
+out=$(DEPS_SEED= ph build)
+expect_contains "$out" 'missing build dependencies: plasma-wayland-protocols vulkan-headers'
+[[ ! -e $W/cmake.log ]] && ok || bad 'compiled without the required packages or a bundle'
+
+t system-deps
+setup_deps system-deps
+fake_pkg "$W/local" plasma-wayland-protocols 1.23.0-1
+fake_pkg "$W/local" vulkan-headers 1:1.4.363.0-1
+out=$(DEPS_SEED= ph build)
+expect_contains "$out" 'fixture reached staging'
+inputs=$(cat "$W/cache/runs/"*/INPUTS)
+expect_contains "$inputs" 'dependencies: system packages'
+expect_contains "$inputs" 'dep plasma-wayland-protocols 1.23.0-1'
+expect_contains "$inputs" 'dep vulkan-headers 1:1.4.363.0-1'
+expect_not_contains "$(cat "$W/cmake.log")" 'CMAKE_PREFIX_PATH'
+expect_contains "$(cat "$W/cmake.log")" "-DVulkan_INCLUDE_DIR=$PH_STOCK_PREFIX/usr/include"
+
+t seeded-bundle-in-user-mode
+setup_deps seeded-bundle
+mkdir -p "$W/seed/prefix" "$W/seed/vulkan-headers/include"
+out=$(PLASMA_HANDOFF_MODE=user DEPS_SEED=$W/seed ph maint)
+expect_contains "$out" 'fixture reached staging'
+inputs=$(cat "$W/work/runs/"*/INPUTS)
+expect_contains "$inputs" "dependencies: bundle $W/work/deps"
+expect_contains "$inputs" 'dep vulkan-headers unknown'
+expect_contains "$(cat "$W/cmake.log")" "-DCMAKE_PREFIX_PATH=$W/work/deps/prefix"
+expect_contains "$(cat "$W/cmake.log")" "-DVulkan_INCLUDE_DIR=$W/work/deps/vulkan-headers/include"
+
+t cached-bundle-precedence
+setup_deps cached-bundle
+mkdir -p "$W/cache/deps/prefix" "$W/cache/deps/vulkan-headers/include"
+fake_pkg "$W/local" plasma-wayland-protocols 1.23.0-1
+fake_pkg "$W/local" vulkan-headers 1:1.4.363.0-1
+printf 'bundled-protocols\n' >"$W/cache/deps/plasma-wayland-protocols.commit"
+printf 'bundled-vulkan\n' >"$W/cache/deps/vulkan-headers.commit"
+out=$(DEPS_SEED= ph build)
+expect_contains "$out" 'fixture reached staging'
+inputs=$(cat "$W/cache/runs/"*/INPUTS)
+expect_contains "$inputs" "dependencies: bundle $W/cache/deps"
+expect_contains "$inputs" 'dep plasma-wayland-protocols bundled-protocols'
+expect_contains "$inputs" 'dep vulkan-headers bundled-vulkan'
+expect_contains "$(cat "$W/cmake.log")" "-DCMAKE_PREFIX_PATH=$W/cache/deps/prefix"
 
 finish

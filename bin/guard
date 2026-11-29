@@ -30,8 +30,12 @@ plasmashell)
 esac
 
 mode=user
+installed_dir=/usr/lib/plasma-handoff
+if [ "${PH_TEST:-0}" = 1 ]; then
+    installed_dir=${PH_STOCK_PREFIX:-}$installed_dir
+fi
 script=$(/usr/bin/readlink -f -- "$0" 2>/dev/null)
-if [ "${script%/*}" = /usr/lib/plasma-handoff ] || [ "${PLASMA_HANDOFF_MODE:-}" = system ]; then
+if [ "${script%/*}" = "$installed_dir" ] || [ "${PLASMA_HANDOFF_MODE:-}" = system ]; then
     mode=system
 fi
 

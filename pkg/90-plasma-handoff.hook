@@ -1,0 +1,15 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = kwin
+Target = plasma-workspace
+Target = kscreenlocker
+Target = qt6-*
+Target = plasma-handoff
+
+[Action]
+Description = Queue the Plasma handoff build
+When = PostTransaction
+Exec = /usr/bin/sh -c 'if [ -d /run/systemd/system ]; then /usr/bin/systemctl --no-block start plasma-handoff-build.service || :; fi'

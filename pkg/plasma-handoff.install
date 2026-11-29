@@ -1,0 +1,37 @@
+post_install() {
+    cat <<'EOF'
+Plasma handoff is disabled. Build, check the result, then enable it:
+  sudo plasma-handoff build
+  plasma-handoff status
+  sudo plasma-handoff enable
+Sign out and back in to use it. If login fails, press Ctrl+Alt+F3, log in,
+and run sudo plasma-handoff disable before starting another desktop session.
+EOF
+}
+
+post_upgrade() {
+    if [ -d /run/systemd/system ]; then
+        printf '%s\n' 'The pacman hook will queue a Plasma handoff rebuild check.'
+    fi
+}
+
+pre_remove() {
+    if [ -d /run/systemd/system ]; then
+        systemctl stop plasma-handoff-build.timer plasma-handoff-build.service || :
+    fi
+    rm -f -- /etc/plasma-handoff/enabled
+}
+
+post_remove() {
+    local state=/var/lib/plasma-handoff current previous build
+    rm -rf -- /var/cache/plasma-handoff
+    current=$(readlink -f -- "$state/current") || current=
+    previous=$(readlink -f -- "$state/previous") || previous=
+    for build in "$state"/builds/*; do
+        [ -d "$build" ] && [ ! -L "$build" ] || continue
+        if [ "$build" != "$current" ] && [ "$build" != "$previous" ]; then
+            rm -rf -- "$build"
+        fi
+    done
+    printf '%s\n' 'Current and previous builds were kept for running Plasma sessions. After reboot, you can remove /var/lib/plasma-handoff to reclaim the space.'
+}

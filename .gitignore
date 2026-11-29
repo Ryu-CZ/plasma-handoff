@@ -1,1 +1,5 @@
 /.test-tmp/
+/pkg/src/
+/pkg/pkg/
+/pkg/plasma-handoff-git/
+/pkg/*.pkg.tar.*

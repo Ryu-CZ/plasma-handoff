@@ -20,13 +20,19 @@ set -euo pipefail
 unset LD_LIBRARY_PATH
 
 self_dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+installed_dir=/usr/lib/plasma-handoff
+if [[ ${PH_TEST:-0} == 1 ]]; then
+    installed_dir=${PH_STOCK_PREFIX:-}$installed_dir
+fi
 handoff_mode=user
-if [[ $self_dir == /usr/lib/plasma-handoff || ${PLASMA_HANDOFF_MODE:-} == system ]]; then
+if [[ $self_dir == "$installed_dir" || ${PLASMA_HANDOFF_MODE:-} == system ]]; then
     handoff_mode=system
 fi
 default_data=$self_dir
+publisher=$self_dir/publish.py
 if [[ ! -d $default_data/config ]]; then
     default_data=$self_dir/..
+    publisher=$default_data/lib/publish.py
 fi
 if [[ $handoff_mode == user || ${PH_TEST:-0} == 1 ]]; then
     default_data=${PLASMA_HANDOFF_DATA:-$default_data}
@@ -505,23 +511,41 @@ step_sources() {
 }
 
 step_deps() {
-    local run=$1 d
-    if [[ $handoff_mode == system && ! -d $work/deps && -z $DEPS_SEED ]]; then
-        echo 'dependencies: installed Plasma Wayland protocols and Vulkan headers' >>"$run/INPUTS"
+    local run=$1 d version
+    local -a packages=(plasma-wayland-protocols vulkan-headers) missing=()
+    if [[ ! -d $work/deps && -z $DEPS_SEED ]]; then
+        echo 'dependencies: system packages' >>"$run/INPUTS"
+        for d in "${packages[@]}"; do
+            if version=$(pkg_version "$d") && [[ -n $version ]]; then
+                echo "dep $d $version" >>"$run/INPUTS"
+            else
+                missing+=("$d")
+            fi
+        done
+        if ((${#missing[@]})); then
+            fail "missing build dependencies: ${missing[*]}; install the packages or supply a bundle with DEPS_SEED"
+            return 1
+        fi
         return 0
     fi
     if [[ ! -d $work/deps ]]; then
-        [[ -n $DEPS_SEED ]] || fail "set DEPS_SEED to a directory containing the build dependencies"
         rm -rf -- "${work:?}/deps.tmp"
         mkdir -p "$work/deps.tmp"
-        cp -a "$DEPS_SEED/prefix" "$DEPS_SEED/vulkan-headers" "$work/deps.tmp/" ||
+        if ! cp -a "$DEPS_SEED/prefix" "$DEPS_SEED/vulkan-headers" "$work/deps.tmp/"; then
             fail "cannot copy build dependencies from $DEPS_SEED"
-        for d in plasma-wayland-protocols vulkan-headers; do
-            git -C "$DEPS_SEED/$d" rev-parse HEAD >"$work/deps.tmp/$d.commit" 2>/dev/null || echo unknown >"$work/deps.tmp/$d.commit"
+            return 1
+        fi
+        for d in "${packages[@]}"; do
+            version=unknown
+            if [[ -e $DEPS_SEED/$d/.git ]]; then
+                version=$(git -C "$DEPS_SEED/$d" rev-parse HEAD 2>/dev/null) || version=unknown
+            fi
+            printf '%s\n' "$version" >"$work/deps.tmp/$d.commit"
         done
         mv -T "$work/deps.tmp" "$work/deps"
     fi
-    for d in plasma-wayland-protocols vulkan-headers; do
+    echo "dependencies: bundle $work/deps" >>"$run/INPUTS"
+    for d in "${packages[@]}"; do
         echo "dep $d $(cat "$work/deps/$d.commit")" >>"$run/INPUTS"
     done
 }
@@ -565,11 +589,19 @@ compile() {
 cmake_build() {
     # $1 run, $2 component, $3... extra cmake args (including the prefix)
     local run=$1 comp=$2 log
+    local -a prefix_args=()
     shift 2
     log=$run/logs/build-$comp.log
-    echo "cmake $comp $*" >>"$run/INPUTS"
+    if [[ -d $work/deps ]]; then
+        prefix_args=("-DCMAKE_PREFIX_PATH=$work/deps/prefix")
+    fi
+    {
+        printf 'cmake %s' "$comp"
+        printf ' %s' "${prefix_args[@]}" "$@"
+        printf '\n'
+    } >>"$run/INPUTS"
     idle_command cmake -S "$run/src/$comp" -B "$run/build/$comp" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_PREFIX_PATH="$work/deps/prefix" "${ccache_args[@]}" "$@" >"$log" 2>&1
+        "${prefix_args[@]}" "${ccache_args[@]}" "$@" >"$log" 2>&1
 }
 
 # KWin and plasma-workspace use the stock install paths, like the Arch
@@ -583,9 +615,9 @@ STOCK_PATHS=(-DCMAKE_INSTALL_PREFIX=/usr -DKDE_INSTALL_LIBEXECDIR=lib)
 RELATIVE_RPATH=-DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
 
 step_build() {
-    local run=$1 started vulkan=$work/deps/vulkan-headers/include
-    if [[ $handoff_mode == system && ! -d $work/deps ]]; then
-        vulkan=$stock_prefix/usr/include
+    local run=$1 started vulkan=$stock_prefix/usr/include
+    if [[ -d $work/deps ]]; then
+        vulkan=$work/deps/vulkan-headers/include
     fi
     started=$(now)
     setup_ccache "$run"
@@ -1271,7 +1303,7 @@ rollback_notice() {
     if [[ $handoff_mode == system ]]; then echo "$*"; else say "$*"; fi
 }
 
-system_helper() { /usr/bin/python3 -I "$config_dir/system-publish.py" "$@"; }
+system_helper() { /usr/bin/python3 -I "$publisher" "$@"; }
 
 require_root() {
     if [[ $(id -u) != 0 ]]; then

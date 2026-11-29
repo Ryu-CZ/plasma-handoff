@@ -6,8 +6,8 @@ unlock. Stock Plasma packages stay installed. The tool builds patched copies
 of KWin, plasmashell and kscreenlocker next to them, tests them, and starts
 them only when they match the installed Plasma and Qt.
 
-**State (2026-11-29): work in progress, not packaged yet.** It runs daily on
-one laptop through a per-user install. The Arch package is the next step.
+**State (2026-11-29): work in progress.** The per-user install runs daily on
+one laptop. The Arch package awaits migration testing on real hardware.
 
 ## What it fixes
 
@@ -67,7 +67,7 @@ internal display.
 | Build and tests as a system user, no session | Works | VM guest: full build in about 11 min, 78 of 78 test runs at normal CPU weight |
 | Gating tests at idle CPU weight | 5 of 85 runs fail at KWin's test connection setup | Likely CPU starvation. Tests will run at normal weight |
 | Logout handoff | Not in this repo yet | |
-| Arch package, pacman hook | Not written yet | |
+| Arch package and pacman hook | Ready for migration testing | |
 | NVIDIA, multiple monitors, hotplug | Untested | |
 
 Lock-handoff limits: only colour and static image wallpapers are cached;
@@ -82,9 +82,40 @@ wallpaper.
 | `bin/plasma-handoff` | Build, test, stage, rollback, garbage collection |
 | `bin/guard` | Starts the patched or stock binary at login |
 | `config/` | Components, test expectations, session environment |
-| `units/` | systemd user units and drop-ins of the per-user install |
+| `units/` | systemd services, timer and session drop-ins |
+| `pkg/` | Arch PKGBUILD, pacman hook and package configuration |
 | `tests/` | Self-tests of the tool and guard; `lock-integration.sh` gating runner |
 | `vm/` | Headless QEMU guest that builds and tests as a system user |
+
+## Install
+
+The system package is untested on real hardware until the migration.
+For an existing per-user install, its `90-plasma-handoff.conf` drop-ins take
+precedence. Move them out of the user unit directories before testing and
+reload with `systemctl --user daemon-reload`. Move them back to restore them.
+
+1. From `pkg/`, run `makepkg --nodeps`, then install the resulting package with
+   `sudo pacman -U ./plasma-handoff-*.pkg.tar.zst`. Undo with
+   `sudo pacman -R plasma-handoff`. Uninstall keeps the current and previous
+   builds for running sessions. Reclaim that space after reboot.
+2. Run `sudo plasma-handoff build` and wait for it to finish. Stop an active
+   build with `sudo systemctl stop plasma-handoff-build.service`. Use
+   `sudo plasma-handoff rollback` to restore a previous published build.
+3. Run `plasma-handoff status` and check the build result and current build.
+   This is read-only, so there is nothing to undo.
+4. Run `sudo plasma-handoff enable` and sign out and back in. To undo, run
+   `sudo plasma-handoff disable` and sign out and back in again.
+5. Leave the splash as it is for this migration. If you changed it, restore
+   the previous splash in System Settings.
+
+`makepkg` reads committed sources from the local repository. To build from
+GitHub, replace the `git+file://…` URL in `pkg/PKGBUILD` with
+`git+https://github.com/Ryu-CZ/plasma-handoff.git`, keeping the source name.
+
+Create `/etc/plasma-handoff/disabled` to force stock Plasma for everyone, or
+`~/.config/plasma-handoff/disabled` for your account. Remove the file to undo.
+If the desktop will not start, press **Ctrl+Alt+F3**, log in, and run
+`sudo plasma-handoff disable` before starting a new graphical session.
 
 ## Self-tests
 
@@ -94,11 +125,8 @@ No root and no live effect; everything runs in a scratch folder.
 PLASMA_HANDOFF_TEST_TMP=$PWD/.test-tmp bash tests/run.sh
 ```
 
-Expected: `test-guard.sh: 213 passed` and `test-maint.sh: 148 passed`.
-
 Building needs about 8 GB RAM, the build dependencies of the three
-components, and network access to invent.kde.org. Install steps follow
-with the package.
+components, and network access to invent.kde.org.
 
 ## History
 

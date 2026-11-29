@@ -1,0 +1,66 @@
+pkgname=plasma-handoff
+pkgver=r4.g3a12d41
+pkgrel=1
+pkgdesc='Build and select tested Plasma Wayland handoff patches'
+arch=(any)
+url=https://github.com/Ryu-CZ/plasma-handoff
+license=(GPL-2.0-or-later)
+depends=(
+    bash binutils cmake coreutils dbus diffutils findutils gawk gcc git glib2
+    grep libnotify ninja pacman pkgconf procps-ng python sed systemd util-linux
+    kwin plasma-workspace kscreenlocker plasma-desktop qt6-wayland
+    # Arch Plasma 6.8.3 makedepends, in addition to python above.
+    baloo extra-cmake-modules kdoctools krunner networkmanager-qt
+    plasma-wayland-protocols qcoro vulkan-headers wayland-protocols xorg-xwayland
+)
+optdepends=('ccache: reuse compiled objects across builds')
+backup=(etc/plasma-handoff/plasma-handoff.conf)
+install=plasma-handoff.install
+# Keep the source name and replace the URL with git+https://github.com/Ryu-CZ/plasma-handoff.git for remote builds.
+source=(
+    "plasma-handoff-git::git+file://$(realpath -- "$startdir/..")"
+    90-plasma-handoff.hook
+    plasma-handoff.conf
+    plasma-handoff.sysusers
+    plasma-handoff.tmpfiles
+)
+sha256sums=('SKIP'
+            'a106ea8b10c5446b27904daf5b762f42b7f6b485cacbcb790baa522605b471a1'
+            '327753e60a05151cba77cb7aac8d7c4a8b823f6e1368314cc19e0a9122ad39fd'
+            '325789e8424a2ba54ef0fa517affe5f5e245c5851892b32cd0a7418bea3e7cb7'
+            '28e3b4a14d4dc17785f78079ae2c3cf3dc6649b6ca98044d892abe38b7e4aebf')
+
+pkgver() {
+    cd "$srcdir/plasma-handoff-git"
+    printf 'r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+package() {
+    local app=$pkgdir/usr/lib/plasma-handoff
+    local user_units=$pkgdir/usr/lib/systemd/user
+    cd "$srcdir/plasma-handoff-git"
+
+    install -Dm755 -t "$app" bin/plasma-handoff bin/guard
+    install -Dm644 lib/publish.py "$app/publish.py"
+    install -Dm644 -t "$app/config" config/*
+    install -Dm755 tests/lock-integration.sh "$app/tests/lock-integration.sh"
+    cp -R patches "$app/"
+    install -d "$pkgdir/usr/bin"
+    ln -s ../lib/plasma-handoff/plasma-handoff "$pkgdir/usr/bin/plasma-handoff"
+
+    install -Dm644 -t "$pkgdir/usr/lib/systemd/system" units/system/*
+    install -Dm644 -t "$user_units" units/user-system/plasma-handoff-health.service
+    local unit
+    for unit in plasma-kwin_wayland.service plasma-plasmashell.service; do
+        install -Dm644 -t "$user_units/$unit.d" "units/user-system/$unit.d/50-plasma-handoff.conf"
+    done
+    install -d "$user_units/plasma-workspace.target.wants"
+    ln -s ../plasma-handoff-health.service "$user_units/plasma-workspace.target.wants/"
+
+    install -Dm644 "$srcdir/plasma-handoff.sysusers" "$pkgdir/usr/lib/sysusers.d/plasma-handoff.conf"
+    install -Dm644 "$srcdir/plasma-handoff.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/plasma-handoff.conf"
+    install -Dm644 "$srcdir/90-plasma-handoff.hook" "$pkgdir/usr/share/libalpm/hooks/90-plasma-handoff.hook"
+    install -Dm644 "$srcdir/plasma-handoff.conf" "$pkgdir/etc/plasma-handoff/plasma-handoff.conf"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
