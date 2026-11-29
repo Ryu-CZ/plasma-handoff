@@ -87,7 +87,7 @@ index d537b3e..024e3bd 100644
 +        if (!m_splash) {
 +            return;
 +        }
-+        qCInfo(KWIN_CORE) << "Startup: released the closed splash:" << reason << "after" << m_elapsed.elapsed() << "ms";
++        qCWarning(KWIN_CORE) << "Startup: released the closed splash:" << reason << "after" << m_elapsed.elapsed() << "ms";
 +        std::exchange(m_splash, nullptr)->unref();
 +        m_repaint();
 +        deleteLater();
@@ -108,7 +108,7 @@ index d537b3e..024e3bd 100644
 +            desktops.append(window->surface());
 +        }
 +    }
-+    qCInfo(KWIN_CORE) << "Startup: splash closed over" << desktops.size() << "desktop window(s)";
++    qCWarning(KWIN_CORE) << "Startup: splash closed over" << desktops.size() << "desktop window(s)";
 +    if (!desktops.isEmpty()) {
 +        new ClosedSplashHold(splash, desktops, [this] {
 +            addRepaintFull();
