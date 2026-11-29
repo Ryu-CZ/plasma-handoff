@@ -51,6 +51,11 @@ if [[ ${PH_TEST:-0} == 1 ]]; then
     idle_secs=${PH_IDLE_SECS:-0} idle_max=${PH_IDLE_MAX:-5}
     ccache_cmd=${PH_CCACHE:?}
 else
+    # Services and sudo may start the tool without HOME (system mode status).
+    if [[ -z ${HOME:-} ]]; then
+        HOME=$(getent passwd "$(id -u)" | cut -d: -f6)
+        HOME=${HOME:-/}
+    fi
     opt=$HOME/.local/opt/plasma-handoff
     state=${XDG_STATE_HOME:-$HOME/.local/state}/plasma-handoff
     config=${XDG_CONFIG_HOME:-$HOME/.config}/plasma-handoff

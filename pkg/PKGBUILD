@@ -1,5 +1,5 @@
 pkgname=plasma-handoff
-pkgver=r6.g03db5ed
+pkgver=r7.g39f2474
 pkgrel=1
 pkgdesc='Build and select tested Plasma Wayland handoff patches'
 arch=(any)
