@@ -4,6 +4,11 @@ Dated results, newest first. Current state is in the [README](../README.md).
 
 ## 2026-11-29
 
+### Release candidate r17.g3a7ed67: VM 20 of 20
+
+The package given for the first real install (adds the splash theme and the
+KWin Startup lines at warning level). All 20 package checks passed, 1240 s.
+
 ### Greeter flavour and logout holder: VM package test 20 of 20
 
 Package `r14.g157bb82`, guest image with plasma-login-manager, 1243 s.
