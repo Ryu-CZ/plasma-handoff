@@ -4,6 +4,14 @@ Dated results, newest first. Current state is in the [README](../README.md).
 
 ## 2026-11-29
 
+### Startup wallpaper export: gated in the VM
+
+Package `r10.gfe625d1` (patch `startup-wallpaper-export`). Same VM package
+test, 13 of 13. All six gating variants passed 7/7. Each handoff scenario
+requires a fresh JPEG at `$XDG_STATE_HOME/plasma-handoff/startup-<output>.jpg`.
+No "Could not export startup wallpaper" warnings. It compiled for the first
+time in this run. Not yet seen on a real login.
+
 ### VM package test: 13 of 13
 
 `vm/run.sh CACHE package` with package `r8.g5719bf5`. CachyOS guest, Plasma
