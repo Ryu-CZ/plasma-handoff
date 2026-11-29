@@ -473,4 +473,39 @@ expect_contains "$inputs" 'dep plasma-wayland-protocols bundled-protocols'
 expect_contains "$inputs" 'dep vulkan-headers bundled-vulkan'
 expect_contains "$(cat "$W/cmake.log")" "-DCMAKE_PREFIX_PATH=$W/cache/deps/prefix"
 
+t mirror-seed-override
+setup mirror-seed
+export PLASMA_HANDOFF_DATA=$W/data PH_HOOKS=$W/hooks
+mkdir -p "$W/data" "$W/offline mirrors/kwin.git" "$W/configured/"{kwin,plasma-workspace}.git
+cp -a "$repo/config" "$W/data/"
+ln -s "$repo/patches" "$repo/tests" "$W/data/"
+printf 'COMPONENT_SEED[kwin]=%q\nCOMPONENT_SEED[plasma-workspace]=%q\n' \
+    "$W/configured/kwin.git" "$W/configured/plasma-workspace.git" >>"$W/data/config/stack.conf"
+cat >"$W/hooks" <<'EOF'
+step_deps() { fail 'fixture reached dependencies' retry; }
+EOF
+cat >"$W/bin/git" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_WORLD/git.log"
+if [[ $1 == clone ]]; then
+    mkdir -p "${!#}"
+elif [[ $3 == rev-parse ]]; then
+    echo fake-commit
+fi
+EOF
+chmod +x "$W/bin/git"
+out=$(PLASMA_HANDOFF_SEED_DIR="$W/offline mirrors" ph build)
+expect_contains "$out" 'fixture reached dependencies'
+trace=$(cat "$W/git.log")
+expect_contains "$trace" "clone -q --mirror $W/offline mirrors/kwin.git "
+expect_contains "$trace" "clone -q --mirror $W/configured/plasma-workspace.git "
+expect_contains "$trace" 'clone -q --mirror https://invent.kde.org/plasma/kscreenlocker.git '
+expect_contains "$trace" 'remote set-url origin https://invent.kde.org/plasma/kwin.git'
+expect_not_contains "$trace" "$W/configured/kwin.git"
+: >"$W/git.log"
+out=$(PLASMA_HANDOFF_MODE=user PLASMA_HANDOFF_SEED_DIR="$W/offline mirrors" ph maint)
+expect_contains "$out" 'fixture reached dependencies'
+expect_contains "$(cat "$W/git.log")" "clone -q --mirror $W/configured/kwin.git "
+expect_not_contains "$(cat "$W/git.log")" "$W/offline mirrors"
+
 finish

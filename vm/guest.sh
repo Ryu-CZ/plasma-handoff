@@ -4,6 +4,7 @@
 # session?  guest.sh build VARIANT     full maint run
 #            guest.sh tests VARIANT... the six test variants on the last build,
 #                                      one round per argument
+#            guest.sh package RUN      install and test the Arch package
 # VARIANT is the device access of the service: sw (none) or udmabuf.
 set -euo pipefail
 [[ $(< /sys/class/dmi/id/product_name) == plasma-handoff-build-guest ]] ||
@@ -11,6 +12,9 @@ set -euo pipefail
 phase=${1:?phase}
 shift
 payload=$(dirname -- "$(realpath -- "$0")")
+if [[ $phase == package ]]; then
+    exec bash "$payload/package-test.sh" "$@"
+fi
 data=/var/lib/plasma-handoff
 home=$data/home
 lib=/usr/local/lib/plasma-handoff

@@ -461,7 +461,7 @@ fail() {
 # Our own mirror per component, cloned from an optional seed or upstream.
 # The upstream tag is fetched only when missing.
 step_sources() {
-    local run=$1 comp pkg ver mirror src entry files file i p tag upstream origin patch_hash
+    local run=$1 comp pkg ver mirror src entry files file i p tag upstream origin seed patch_hash
     mkdir -p "$work/git" "$run/src" "$run/patches"
     patch_hash=$(patch_manifest | hash) || fail "cannot read patch data; see $run/logs/step-sources.log"
     printf 'data %s\ndata sha256 %s\n' "$data_dir" "$patch_hash" >>"$run/INPUTS"
@@ -473,6 +473,10 @@ step_sources() {
         if [[ ! -d $mirror ]]; then
             upstream=${COMPONENT_UPSTREAM[$comp]}
             origin=${COMPONENT_SEED[$comp]:-}
+            if [[ $handoff_mode == system && -n ${PLASMA_HANDOFF_SEED_DIR:-} ]]; then
+                seed=$PLASMA_HANDOFF_SEED_DIR/$comp.git
+                [[ ! -d $seed ]] || origin=$seed
+            fi
             [[ -d $origin ]] || origin=$upstream
             rm -rf -- "${mirror:?}.tmp"
             idle_command git clone -q --mirror "$origin" "$mirror.tmp" &&

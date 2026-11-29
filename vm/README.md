@@ -28,9 +28,28 @@ bash vm/run.sh "$C" tests udmabuf udmabuf   # two test rounds, no rebuild
   over from an aborted image build, remove it inside
   `unshare --map-root-user --map-auto`.
 
+## Package test
+
+From the repository root, use a clean commit with the package test code and
+the existing guest image and source mirrors. Build the package without
+installing it on the host.
+
+```bash
+C=$HOME/.cache/plasma-handoff-maint/vm
+(cd pkg && makepkg -f --nodeps --noconfirm)
+PACKAGE=$(makepkg -D pkg --packagelist) bash vm/make-payload.sh "$C"
+VM_TIMEOUT=7200 bash vm/run.sh "$C" package
+```
+
+Read `summary` and `logs/` in `$C/results/package-<timestamp>/`. The same
+directory contains the serial and QEMU logs. The guest installs from the
+payload offline and stops after reporting any missing package dependencies.
+On a first build it records rollback as skipped because there is no previous
+build. The package phase exits nonzero on a failed check.
+
 ## Read the result
 
-`run.sh` exits 0 even when the build or the tests fail. Read these lines:
+The `build` and `tests` phases can exit 0 even when a check fails. Read these lines:
 
 | Line | Meaning |
 |---|---|
@@ -58,6 +77,7 @@ results under `/results`. `debugfs` prints ownership warnings; ignore them.
 | `make-payload.sh` | read-only input disk |
 | `run.sh`, `serial.py` | QEMU/KVM with no network, driven over the serial console |
 | `guest.sh` | build user, service units, evidence |
+| `package-test.sh` | offline package lifecycle checks and evidence |
 | `variants.sh` | the six test variants without a rebuild |
 
 | Variant | Devices the service gets |
@@ -70,5 +90,5 @@ results under `/results`. `debugfs` prints ownership warnings; ignore them.
 - The guest has no network. Source and dependency downloads are not tested.
 - Software rendering only. Nothing here says anything about NVIDIA or real
   displays.
-- The tool still uses paths under the build user's home.
+- The `build` and `tests` phases keep work under the build user's home.
 - Set `QEMU_PREFIX` to use a different unpacked QEMU.

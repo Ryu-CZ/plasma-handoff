@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# Run from guest.sh on a disposable package-test boot.
+set -uo pipefail
+dmi=/sys/class/dmi/id/product_name
+if [[ $EUID != 0 || ! -r $dmi || $(<"$dmi") != plasma-handoff-build-guest ]]; then
+    echo 'FAIL package-run: this script requires the root shell of the build test guest' >&2
+    exit 1
+fi
+run=${1:-}
+if [[ ! $run =~ ^package-[0-9]{8}T[0-9]{6}$ ]]; then
+    echo 'FAIL package-run: expected a package run name from vm/run.sh' >&2
+    exit 2
+fi
+
+payload=$(dirname -- "$(realpath -- "$0")")
+work=/mnt/plasma-handoff-work
+if ! mkdir -p "$work" || ! { mountpoint -q "$work" || mount /dev/vdc "$work"; }; then
+    echo 'FAIL package-run: could not mount the guest work disk' >&2
+    exit 1
+fi
+out=$work/results/$run
+logs=$out/logs
+mkdir -p "$logs" || exit 1
+summary=$out/summary
+: >"$summary" || exit 1
+
+package=$payload/plasma-handoff.pkg.tar.zst
+app=/usr/lib/plasma-handoff
+tool=/usr/bin/plasma-handoff
+state=/var/lib/plasma-handoff
+builds=$state/builds
+cache=/var/cache/plasma-handoff
+conf=/etc/plasma-handoff
+unit=plasma-handoff-build.service
+timer=plasma-handoff-build.timer
+user_units=/usr/lib/systemd/user
+kwin_dropin=$user_units/plasma-kwin_wayland.service.d/50-plasma-handoff.conf
+shell_dropin=$user_units/plasma-plasmashell.service.d/50-plasma-handoff.conf
+health=plasma-handoff-health.service
+tester_home= tester_runtime= published=
+failed=0
+
+# An unsigned local artifact on the read-only payload is the only package source.
+cat >"$out/pacman.conf" <<'EOF'
+[options]
+LocalFileSigLevel = Never
+EOF
+pacman_offline=(pacman --config "$out/pacman.conf")
+
+fail() { reason=$*; return 1; }
+
+check() {
+    local name=$1 reason=
+    shift
+    if "$@"; then
+        printf 'PASS %s%s\n' "$name" "${reason:+ ($reason)}" | tee -a "$summary"
+    else
+        printf 'FAIL %s: %s\n' "$name" "${reason:-see logs}" | tee -a "$summary"
+        failed=1
+        return 1
+    fi
+}
+
+unit_journal() { journalctl -b -u "$unit" --no-pager -o short-monotonic; }
+trap 'unit_journal >"$logs/unit.log" 2>&1 || :' EXIT
+
+test_install() {
+    [[ -f $package ]] || fail 'package missing from payload; rebuild with PACKAGE=' || return 1
+    # The initial install also fires the hook. Hold the first build until the
+    # stock checks and seed setup are complete. Reinstall tests the live hook.
+    systemctl mask --runtime "$unit" >"$logs/install-mask.log" 2>&1 ||
+        fail 'could not hold the build service (install-mask.log)' || return 1
+    if ! "${pacman_offline[@]}" -U --noconfirm "$package" >"$logs/install.log" 2>&1; then
+        local -a deps=()
+        local missing
+        mapfile -t deps < <(bsdtar -xOf "$package" .PKGINFO | sed -n 's/^depend = //p')
+        if ((${#deps[@]})); then
+            "${pacman_offline[@]}" -T "${deps[@]}" >"$logs/missing-dependencies.log" 2>>"$logs/install.log" || :
+            missing=$(paste -sd ' ' "$logs/missing-dependencies.log")
+            [[ -z $missing ]] || fail "missing dependencies: $missing" || return 1
+        fi
+        fail 'offline pacman -U failed (install.log)'
+        return 1
+    fi
+    cp "$kwin_dropin" "$out/kwin-dropin.conf" 2>"$logs/save-dropin.log" || :
+}
+
+test_files() {
+    local file
+    for file in "$tool" "$app/plasma-handoff" "$app/guard"; do
+        [[ -x $file ]] || fail "missing executable $file" || return 1
+    done
+    for file in "/usr/lib/systemd/system/$unit" "/usr/lib/systemd/system/$timer" \
+        "$kwin_dropin" "$shell_dropin" "$user_units/$health" "$user_units/plasma-workspace.target.wants/$health" \
+        /usr/share/libalpm/hooks/90-plasma-handoff.hook; do
+        [[ -f $file ]] || fail "missing $file" || return 1
+    done
+    getent passwd plasma-handoff >"$logs/build-user.log" || fail 'sysusers did not create plasma-handoff' || return 1
+    [[ $(cut -d: -f6 "$logs/build-user.log") == "$cache" ]] || fail 'build user has the wrong home' || return 1
+    for file in "$builds" "$conf"; do
+        [[ -d $file && $(stat -c '%u:%g %a' "$file") == '0:0 755' ]] || fail "expected $file to be root:root 0755" || return 1
+    done
+}
+
+prepare_tester() {
+    [[ -z $tester_runtime ]] || return 0
+    local uid runtime
+    id tester >/dev/null 2>&1 || useradd --create-home tester >>"$logs/tester.log" 2>&1 ||
+        fail 'could not create tester (tester.log)' || return 1
+    uid=$(id -u tester) || return 1
+    ((uid >= 1000 && uid < 65534)) || fail "tester is not a regular user (uid $uid)" || return 1
+    tester_home=$(getent passwd tester | cut -d: -f6)
+    runtime=/run/user/$uid
+    install -d -m0700 -o tester -g "$(id -gn tester)" "$runtime" >>"$logs/tester.log" 2>&1 ||
+        fail 'could not create tester runtime directory (tester.log)' || return 1
+    tester_runtime=$runtime
+}
+
+as_tester() {
+    timeout -k 3s 20s runuser -u tester -- env -i PATH=/usr/bin:/bin HOME="$tester_home" \
+        XDG_RUNTIME_DIR="$tester_runtime" USER=tester LOGNAME=tester "$@"
+}
+
+test_not_enabled() {
+    [[ ! -e $conf/enabled && ! -L $conf/enabled ]] || fail 'enabled marker present' || return 1
+    local timer_state
+    timer_state=$(systemctl is-enabled "$timer" 2>"$logs/timer.log") || :
+    [[ $timer_state == disabled ]] || fail "expected a disabled timer, got ${timer_state:-no state} (timer.log)" || return 1
+    prepare_tester || return 1
+    as_tester "$tool" status >"$logs/status-before-build.log" 2>&1 &&
+        grep -Fxq 'enabled: no' "$logs/status-before-build.log" || fail 'status failed for tester (status-before-build.log)'
+}
+
+test_guard_stock() {
+    local log=$1 expected=$2
+    prepare_tester || return 1
+    as_tester "$app/guard" kwin --version >"$log" 2>&1 || :
+    grep -Fq "plasma-handoff guard[kwin]: stock: $expected" "$log" || fail "missing stock decision or reason (${log##*/})"
+}
+
+test_guard_before_build() {
+    [[ ! -e $state/current && ! -L $state/current ]] || fail 'current exists before the build check' || return 1
+    test_guard_stock "$logs/guard-stock-before-build.log" 'system handoff is disabled'
+}
+
+test_build() {
+    local seeds=$cache/seeds dropin=/run/systemd/system/$unit.d build bad component
+    for component in kwin plasma-workspace kscreenlocker; do
+        [[ -d $payload/home/.cache/plasma-handoff-maint/git/$component.git ]] ||
+            fail "payload is missing $component.git" || return 1
+    done
+    # Copy out of the read-only payload so Git sees build-user-owned mirrors.
+    {
+        mkdir -p "$seeds" "$dropin" &&
+            cp -a "$payload/home/.cache/plasma-handoff-maint/git/." "$seeds/" &&
+            chown -R "plasma-handoff:$(id -gn plasma-handoff)" "$seeds" &&
+            printf '[Service]\nEnvironment=PLASMA_HANDOFF_SEED_DIR=%s\n' "$seeds" >"$dropin/50-offline-seeds.conf" &&
+            systemctl unmask --runtime "$unit" && systemctl daemon-reload
+    } >"$logs/build-setup.log" 2>&1 || fail 'could not prepare the build service (build-setup.log)' || return 1
+
+    if ! timeout -k 10s 60m systemctl start "$unit" >"$logs/build-start.log" 2>&1; then
+        systemctl stop --no-block "$unit" >>"$logs/build-start.log" 2>&1 || :
+        unit_journal >"$logs/build-journal.log" 2>&1 || :
+        fail 'build service failed or timed out after 60 minutes (build-journal.log)'
+        return 1
+    fi
+    unit_journal >"$logs/build-journal.log" 2>&1 || :
+    systemctl show -p Result -p ExecMainStatus "$unit" >"$logs/build-result.log" || return 1
+    grep -Fxq 'Result=success' "$logs/build-result.log" || fail 'unit result was not success (build-result.log)' || return 1
+    build=$(readlink -e "$state/current") || fail 'current is missing after build' || return 1
+    [[ -L $state/current && -d $build && ${build%/*} == "$builds" ]] || fail "current points outside builds: $build" || return 1
+    bad=$(find "$build" \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit) || return 1
+    [[ -z $bad ]] || fail "wrong ownership or writable by group or others: $bad" || return 1
+    "$tool" status >"$logs/status-after-build.log" 2>&1 &&
+        grep -Fq "published ${build##*/}" "$logs/status-after-build.log" || fail 'status did not record publication (status-after-build.log)' || return 1
+    cp "$build/"{INPUTS,STAMP,TESTS} "$logs/" 2>"$logs/build-metadata.log" || :
+    published=$build
+}
+
+test_guard_patched() {
+    [[ -n $published ]] || fail 'requires a published build' || return 1
+    prepare_tester || return 1
+    "$tool" enable >"$logs/enable.log" 2>&1 || fail 'enable failed (enable.log)' || return 1
+    as_tester "$app/guard" kwin --version >"$logs/guard-patched.log" 2>&1 || :
+    grep -Fq "plasma-handoff guard[kwin]: patched: $published/bin/kwin_wayland_wrapper " "$logs/guard-patched.log" ||
+        fail 'missing patched decision for current (guard-patched.log)'
+}
+
+test_guard_tamper() {
+    [[ -n $published && -e $conf/enabled ]] || fail 'requires an enabled published build' || return 1
+    local binary=$published/bin/kwin_wayland_wrapper mode rc=0 log=$logs/guard-tamper.log
+    mode=$(stat -c '%a' "$binary") || return 1
+    chmod g+w "$binary" || fail 'could not make the patched binary group writable' || return 1
+    as_tester "$app/guard" kwin --version >"$log" 2>&1 || :
+    chmod "$mode" "$binary" || rc=$?
+    ((rc == 0)) || fail 'could not restore the patched binary mode' || return 1
+    grep -Eq 'guard\[kwin\]: stock: .*unsafe ownership, permissions or target for bin/kwin_wayland_wrapper' "$log" ||
+        fail 'missing stock permission decision (guard-tamper.log)'
+}
+
+test_publish_reject() {
+    [[ -n $published ]] || fail 'requires a published build' || return 1
+    local candidate=$cache/staging/vm-tamper rc=0
+    if ! { cp -a "$published" "$candidate" && printf '\n# tampered by package test\n' >>"$candidate/ENV" && touch "$candidate"; }; then
+        rm -rf -- "${candidate:?}"
+        fail 'could not prepare the tampered stage'
+        return 1
+    fi
+    "$tool" publish >"$logs/publish-reject.log" 2>&1 || rc=$?
+    rm -rf -- "${candidate:?}" || fail 'could not remove tampered stage before reinstall' || return 1
+    ((rc != 0)) || fail 'publish accepted the tampered stage' || return 1
+    [[ $(readlink -e "$state/current") == "$published" ]] || fail 'current changed after rejection' || return 1
+    "$tool" status >"$logs/status-after-reject.log" 2>&1 &&
+        grep -Fq "last failure: publish rejected vm-tamper: hash mismatch for 'ENV'" "$logs/status-after-reject.log" ||
+        fail 'status did not record the hash rejection (status-after-reject.log)'
+}
+
+test_hook() {
+    [[ -n $published ]] || fail 'requires a published build to check the unchanged key' || return 1
+    local cursor deadline active result previous
+    previous=$(readlink "$state/previous") || previous=
+    journalctl --sync || :
+    cursor=$(journalctl -b -u "$unit" -n 1 --show-cursor --no-pager -o cat | sed -n 's/^-- cursor: //p')
+    [[ -n $cursor ]] || fail 'no journal cursor before reinstall' || return 1
+    "${pacman_offline[@]}" -U --noconfirm "$package" >"$logs/reinstall.log" 2>&1 || fail 'reinstall failed (reinstall.log)' || return 1
+    grep -Fq 'Queue the Plasma handoff build' "$logs/reinstall.log" || fail 'pacman did not report the hook (reinstall.log)' || return 1
+
+    deadline=$((SECONDS + 180))
+    while ((SECONDS < deadline)); do
+        journalctl -b -u "$unit" --after-cursor="$cursor" --no-pager -o cat >"$logs/hook-journal.log" 2>&1 || return 1
+        active=$(systemctl show -p ActiveState --value "$unit")
+        result=$(systemctl show -p Result --value "$unit")
+        if [[ $active == inactive && $result == success ]] && grep -Fxq "up to date: ${published##*/}" "$logs/hook-journal.log"; then
+            [[ $(readlink -e "$state/current") == "$published" && $(readlink "$state/previous" 2>/dev/null) == "$previous" ]] ||
+                fail 'hook changed the build pointers' || return 1
+            if grep -Fq 'maint: building ' "$logs/hook-journal.log"; then
+                fail 'hook rebuilt the unchanged inputs (hook-journal.log)'
+                return 1
+            fi
+            return 0
+        fi
+        [[ $active != failed ]] || fail 'hook build service failed (hook-journal.log)' || return 1
+        sleep 2
+    done
+    fail 'no completed up-to-date invocation after reinstall (hook-journal.log)'
+}
+
+test_rollback() {
+    local before previous
+    if [[ ! -L $state/previous ]]; then
+        reason='skipped: no previous build'
+        return 0
+    fi
+    before=$(readlink -e "$state/current") && previous=$(readlink -e "$state/previous") ||
+        fail 'could not resolve current and previous' || return 1
+    "$tool" rollback >"$logs/rollback.log" 2>&1 || fail 'rollback failed (rollback.log)' || return 1
+    [[ $(readlink -e "$state/current") == "$previous" && $(readlink -e "$state/previous") == "$before" ]] ||
+        fail 'rollback did not swap current and previous'
+}
+
+test_remove() {
+    local current previous build
+    current=$(readlink -e "$state/current") || current=
+    previous=$(readlink -e "$state/previous") || previous=
+    # Exercise pruning even on a first run with only a current build.
+    if [[ -d $builds ]]; then
+        mkdir "$builds/vm-unused" || fail 'could not create an unreferenced removal fixture' || return 1
+    fi
+    "${pacman_offline[@]}" -R --noconfirm plasma-handoff >"$logs/remove.log" 2>&1 || fail 'pacman removal failed (remove.log)' || return 1
+    find "$state" "$conf" -maxdepth 2 -printf '%M %u:%g %p -> %l\n' >"$logs/remains.log" 2>&1 || :
+    cat "$logs/remains.log"
+    for build in "$app" "$cache" "$conf/enabled"; do
+        [[ ! -e $build && ! -L $build ]] || fail "removal left $build" || return 1
+    done
+    for build in "$builds"/*; do
+        [[ ! -e $build || $build == "$current" || $build == "$previous" ]] || fail "unreferenced build left behind: $build" || return 1
+    done
+    [[ $(readlink -e "$state/current") == "$current" && $(readlink -e "$state/previous") == "$previous" ]] ||
+        fail 'removal did not preserve the referenced builds'
+}
+
+test_guard_after_remove() {
+    [[ ! -e $kwin_dropin && ! -e $shell_dropin ]] || fail 'packaged drop-ins still present' || return 1
+    prepare_tester || return 1
+    local body
+    body=$(sed -n "s|^ExecStart=/bin/sh -c '\\(.*\\)' guard --xwayland$|\\1|p" "$out/kwin-dropin.conf") || return 1
+    [[ -n $body ]] || fail 'could not read the saved KWin ExecStart line' || return 1
+    # systemd passes literal dollar signs to the shell for each $$ in ExecStart.
+    body=${body//\$\$/\$}
+    as_tester /bin/sh -xc "$body" guard --xwayland >"$logs/guard-after-remove.log" 2>&1 || :
+    grep -Fxq '+ exec /usr/bin/kwin_wayland_wrapper --xwayland' "$logs/guard-after-remove.log" ||
+        fail 'saved drop-in did not exec the stock wrapper (guard-after-remove.log)'
+}
+
+{
+    uname -a
+    ls -l /dev/udmabuf
+    getent group kvm
+} >"$logs/guest.log" 2>&1
+check install test_install || exit 1
+check files test_files || :
+check not-enabled test_not_enabled || :
+check guard-stock-before-build test_guard_before_build || :
+check build test_build || :
+check guard-not-enabled test_guard_stock "$logs/guard-not-enabled.log" 'system handoff is disabled' || :
+check guard-patched test_guard_patched || :
+check guard-tamper test_guard_tamper || :
+check publish-reject test_publish_reject || :
+check hook test_hook || :
+check rollback test_rollback || :
+[[ ! -d $state/logs ]] || cp -a "$state/logs" "$out/published-logs" || :
+check remove test_remove || :
+check guard-after-remove test_guard_after_remove || :
+cp /var/log/pacman.log "$logs/pacman.log" 2>/dev/null || :
+exit "$failed"
