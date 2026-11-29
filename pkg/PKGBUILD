@@ -7,7 +7,7 @@ url=https://github.com/Ryu-CZ/plasma-handoff
 license=(GPL-2.0-or-later)
 depends=(
     bash binutils cmake coreutils dbus diffutils findutils gawk gcc git glib2
-    grep ninja pacman pkgconf procps-ng python sed systemd util-linux
+    grep kconfig ninja pacman pkgconf procps-ng python sed systemd util-linux
     kwin plasma-workspace kscreenlocker plasma-desktop qt6-wayland
     # Arch Plasma 6.8.3 makedepends, in addition to python above.
     baloo extra-cmake-modules kdoctools krunner networkmanager-qt
@@ -66,6 +66,11 @@ package() {
     done
     install -d "$user_units/plasma-workspace.target.wants"
     ln -s ../plasma-handoff-health.service "$user_units/plasma-workspace.target.wants/"
+
+    local splash=splash/org.plasmahandoff.splash
+    local look_and_feel=$pkgdir/usr/share/plasma/look-and-feel/org.plasmahandoff.splash
+    install -Dm644 "$splash/metadata.json" "$look_and_feel/metadata.json"
+    install -Dm644 "$splash/contents/splash/Splash.qml" "$look_and_feel/contents/splash/Splash.qml"
 
     install -Dm644 "$srcdir/plasma-handoff.sysusers" "$pkgdir/usr/lib/sysusers.d/plasma-handoff.conf"
     install -Dm644 "$srcdir/plasma-handoff.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/plasma-handoff.conf"

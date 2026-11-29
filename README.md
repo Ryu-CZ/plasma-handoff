@@ -106,8 +106,13 @@ reload with `systemctl --user daemon-reload`. Move them back to restore them.
    This is read-only, so there is nothing to undo.
 4. Run `sudo plasma-handoff enable` and sign out and back in. To undo, run
    `sudo plasma-handoff disable` and sign out and back in again.
-5. Leave the splash as it is for this migration. If you changed it, restore
-   the previous splash in System Settings.
+5. Run `plasma-handoff splash on` to use the wallpaper splash. Undo with
+   `plasma-handoff splash off` before uninstalling.
+
+The splash tries your exported startup wallpaper, then the current build's
+wallpaper, then black. It still tries those images with `startup_wallpaper=off`
+in `/etc/plasma-handoff/plasma-handoff.conf`, which disables KWin's startup
+wallpaper.
 
 `makepkg` reads committed sources from the local repository. To build from
 GitHub, replace the `git+file://…` URL in `pkg/PKGBUILD` with

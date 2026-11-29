@@ -16,6 +16,7 @@ post_upgrade() {
 }
 
 pre_remove() {
+    printf '%s\n' 'Removing org.plasmahandoff.splash falls back to Plasma’s default splash. Run plasma-handoff splash off before removal to restore your saved theme.'
     if [ -d /run/systemd/system ]; then
         systemctl stop plasma-handoff-build.timer plasma-handoff-build.service || :
     fi
@@ -41,4 +42,5 @@ post_remove() {
         done
     done
     printf '%s\n' 'Current and previous builds were kept for running Plasma sessions. After reboot, you can remove /var/lib/plasma-handoff to reclaim the space.'
+    printf '%s\n' 'Reminder for users of org.plasmahandoff.splash: run plasma-handoff splash off before uninstalling to restore your saved theme.'
 }

@@ -10,6 +10,8 @@
 #                                     record loaded packages for the next build
 #   plasma-handoff greeter [enable|disable|status]
 #                                    manage the packaged logout handoff as root
+#   plasma-handoff splash on|off|status
+#                                    manage the startup splash for this user
 #   plasma-handoff observe           record packages the running session loads
 # System mode commands: build, publish, enable, disable, rollback, status.
 #
@@ -1680,6 +1682,56 @@ cmd_system_greeter() {
     esac
 }
 
+cmd_splash() (
+    if (($# != 1)); then
+        echo 'usage: plasma-handoff splash on|off|status' >&2
+        return 2
+    fi
+    if ((EUID == 0)); then
+        echo 'Run plasma-handoff splash from your user account.' >&2
+        return 1
+    fi
+
+    local ours=org.plasmahandoff.splash breeze=org.kde.breeze.desktop theme temporary
+    local splash_state=${XDG_STATE_HOME:-$HOME/.local/state}/plasma-handoff
+    local backup=$splash_state/ksplash-before
+    local -a key=(--file ksplashrc --group KSplash --key Theme)
+    case $1 in
+        status)
+            theme=$(kreadconfig6 "${key[@]}" --default "$breeze")
+            printf 'splash theme: %s\n' "$theme"
+            if [[ $theme == "$ours" ]]; then
+                echo 'plasma-handoff splash: yes'
+            else
+                echo 'plasma-handoff splash: no'
+            fi
+            return 0
+            ;;
+        on | off) ;;
+        *) echo 'usage: plasma-handoff splash on|off|status' >&2; return 2 ;;
+    esac
+
+    umask 077
+    mkdir -p -- "$splash_state"
+    exec 9<"$splash_state"
+    flock 9
+    if [[ $1 == on ]]; then
+        theme=$(kreadconfig6 "${key[@]}" --default "$breeze")
+        [[ $theme != "$ours" ]] || return 0
+        temporary=$(mktemp -- "$splash_state/.ksplash-before.XXXXXX")
+        trap 'rm -f -- "$temporary"' EXIT
+        printf '%s\n' "$theme" >"$temporary"
+        mv -fT -- "$temporary" "$backup"
+        theme=$ours
+    else
+        theme=$breeze
+        if [[ -f $backup ]]; then
+            theme=$(<"$backup")
+        fi
+    fi
+    kwriteconfig6 "${key[@]}" -- "$theme"
+)
+
 if [[ $handoff_mode == system ]]; then
     # shellcheck source=../lib/greeter.sh
     source "$greeter_tools"
@@ -1708,6 +1760,7 @@ reset) cmd_reset ;;
 health) shift; cmd_health "$@" ;;
 observe) cmd_observe ;;
 greeter) cmd_greeter ;;
--h | --help | help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
+splash) shift; cmd_splash "$@" ;;
+-h | --help | help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
 *) echo "unknown command $1" >&2; exit 2 ;;
 esac

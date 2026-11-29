@@ -1,0 +1,9 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Id": "org.plasmahandoff.splash",
+        "Name": "Plasma Handoff",
+        "Description": "A Plasma startup splash that shows the desktop wallpaper",
+        "Version": "0.1"
+    }
+}
