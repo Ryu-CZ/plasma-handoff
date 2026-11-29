@@ -1,0 +1,13 @@
+# Reset crash-loop counters, report stock fallbacks and observe loaded packages.
+[Unit]
+Description=Check the patched Plasma session
+After=plasma-plasmashell.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/plasma-handoff/plasma-handoff health --watch
+Nice=10
+
+[Install]
+WantedBy=plasma-workspace.target

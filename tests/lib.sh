@@ -11,6 +11,7 @@ current_test=
 test_root=${PLASMA_HANDOFF_TEST_TMP:-${PH_TEST_TMP:-${XDG_CACHE_HOME:-$HOME/.cache}/plasma-handoff-maint/test-tmp}}
 mkdir -p "$test_root"
 T=$(mktemp -d "$test_root/run.XXXXXX")
+export TMPDIR=$T
 trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf -- "${T:?}"' EXIT
 
 t() {

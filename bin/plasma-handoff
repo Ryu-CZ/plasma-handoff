@@ -10,8 +10,9 @@
 #                                     record loaded packages for the next build
 #   plasma-handoff greeter           check the login-screen bundle (read only)
 #   plasma-handoff observe           record packages the running session loads
+# System mode commands: build, publish, enable, disable, rollback, status.
 #
-# See DESIGN.md. Never needs root; never touches running processes.
+# Changes to the selected build take effect at the next login.
 set -euo pipefail
 
 # A shell inside a session of an older build may carry its library path, which
@@ -19,11 +20,18 @@ set -euo pipefail
 unset LD_LIBRARY_PATH
 
 self_dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+handoff_mode=user
+if [[ $self_dir == /usr/lib/plasma-handoff || ${PLASMA_HANDOFF_MODE:-} == system ]]; then
+    handoff_mode=system
+fi
 default_data=$self_dir
 if [[ ! -d $default_data/config ]]; then
     default_data=$self_dir/..
 fi
-data_dir=$(CDPATH= cd -- "${PLASMA_HANDOFF_DATA:-$default_data}" && pwd -P)
+if [[ $handoff_mode == user || ${PH_TEST:-0} == 1 ]]; then
+    default_data=${PLASMA_HANDOFF_DATA:-$default_data}
+fi
+data_dir=$(CDPATH= cd -- "$default_data" && pwd -P)
 config_dir=$data_dir/config
 guard=$self_dir/guard
 
@@ -48,12 +56,28 @@ else
     systemctl_cmd=systemctl stock_prefix= ccache_cmd=/usr/bin/ccache
     idle_secs=60 idle_max=3600
 fi
+if [[ $handoff_mode == system ]]; then
+    if [[ ${PH_TEST:-0} == 1 ]]; then
+        opt=${PH_SYSTEM_LIB:?} work=${PH_SYSTEM_CACHE:?} config=${PH_SYSTEM_CONFIG:?}
+        system_runtime=${PH_SYSTEM_RUNTIME:?}
+    else
+        opt=/var/lib/plasma-handoff work=/var/cache/plasma-handoff config=/etc/plasma-handoff
+        system_runtime=/run/plasma-handoff
+    fi
+    staging=$work/staging
+    hold_dir=$opt/held
+else
+    hold_dir=$state/held
+fi
 
 declare -A COMPONENT_SEED=()
 # shellcheck source=../config/stack.conf
 source "$config_dir/stack.conf"
 # shellcheck source=../config/tests.conf
 source "$config_dir/tests.conf"
+if [[ $handoff_mode == system ]]; then
+    FIXED_GATE+=(qt6-base)
+fi
 
 # ---------------------------------------------------------------- helpers
 
@@ -374,13 +398,13 @@ desired_key() {
 # would build from; once the config or one of those packages changes, the hold
 # no longer applies.
 held_build() {
-    [[ -r $state/held/BUILD && -r $state/held/CONFIG && -r $state/held/STAMP ]] || return 1
-    [[ $(cat "$state/held/CONFIG") == "$(config_hash)" ]] || return 1
-    stamp_diff "$state/held" >/dev/null || return 1
-    cat "$state/held/BUILD"
+    [[ -r $hold_dir/BUILD && -r $hold_dir/CONFIG && -r $hold_dir/STAMP ]] || return 1
+    [[ $(cat "$hold_dir/CONFIG") == "$(config_hash)" ]] || return 1
+    stamp_diff "$hold_dir" >/dev/null || return 1
+    cat "$hold_dir/BUILD"
 }
 
-release_hold() { rm -rf "$state/held"; }
+release_hold() { rm -rf "$hold_dir"; }
 
 on_ac() {
     local d any=0
@@ -445,19 +469,19 @@ step_sources() {
             origin=${COMPONENT_SEED[$comp]:-}
             [[ -d $origin ]] || origin=$upstream
             rm -rf -- "${mirror:?}.tmp"
-            git clone -q --mirror "$origin" "$mirror.tmp" &&
+            idle_command git clone -q --mirror "$origin" "$mirror.tmp" &&
                 git -C "$mirror.tmp" remote set-url origin "$upstream" &&
                 mv -T "$mirror.tmp" "$mirror" || fail "cannot clone $comp mirror from $origin"
         fi
         if ! git -C "$mirror" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
-            git -C "$mirror" fetch -q --tags origin >>"$run/logs/fetch-$comp.log" 2>&1 ||
+            idle_command git -C "$mirror" fetch -q --tags origin >>"$run/logs/fetch-$comp.log" 2>&1 ||
                 fail "cannot fetch $comp tags from ${COMPONENT_UPSTREAM[$comp]}" retry
             git -C "$mirror" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null ||
                 fail "upstream has no tag $tag for $comp yet" retry
         fi
         src=$run/src/$comp
         rm -rf -- "${src:?}"
-        git clone -q --shared --no-checkout "$mirror" "$src"
+        idle_command git clone -q --shared --no-checkout "$mirror" "$src"
         git -C "$src" -c advice.detachedHead=false checkout -q "$tag"
         echo "component $comp package $pkg-$(pkg_version "$pkg") tag $tag commit $(git -C "$src" rev-parse HEAD)" >>"$run/INPUTS"
         files=$(patch_series "$comp") || fail "cannot read $comp patch data; see $run/logs/step-sources.log"
@@ -482,6 +506,10 @@ step_sources() {
 
 step_deps() {
     local run=$1 d
+    if [[ $handoff_mode == system && ! -d $work/deps && -z $DEPS_SEED ]]; then
+        echo 'dependencies: installed Plasma Wayland protocols and Vulkan headers' >>"$run/INPUTS"
+        return 0
+    fi
     if [[ ! -d $work/deps ]]; then
         [[ -n $DEPS_SEED ]] || fail "set DEPS_SEED to a directory containing the build dependencies"
         rm -rf -- "${work:?}/deps.tmp"
@@ -516,13 +544,22 @@ setup_ccache() {
     ccache_args=("-DCMAKE_C_COMPILER_LAUNCHER=$ccache_cmd" "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccache_cmd")
 }
 
+idle_command() {
+    if [[ ${PH_NO_NICE:-0} != 1 ]] && command -v chrt >/dev/null &&
+        command -v nice >/dev/null && command -v ionice >/dev/null; then
+        chrt --idle 0 nice -n 19 ionice -c 3 "$@"
+    else
+        "$@"
+    fi
+}
+
 compile() {
     # $1 run, $2 component, $3... extra cmake --build args
     local run=$1 comp=$2 jobs
     shift 2
     jobs=$(build_jobs)
     echo "compiling $comp with $jobs jobs" >>"$run/logs/build-$comp.log"
-    cmake --build "$run/build/$comp" --parallel "$jobs" "$@" >>"$run/logs/build-$comp.log" 2>&1
+    idle_command cmake --build "$run/build/$comp" --parallel "$jobs" "$@" >>"$run/logs/build-$comp.log" 2>&1
 }
 
 cmake_build() {
@@ -531,7 +568,7 @@ cmake_build() {
     shift 2
     log=$run/logs/build-$comp.log
     echo "cmake $comp $*" >>"$run/INPUTS"
-    cmake -S "$run/src/$comp" -B "$run/build/$comp" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    idle_command cmake -S "$run/src/$comp" -B "$run/build/$comp" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_PREFIX_PATH="$work/deps/prefix" "${ccache_args[@]}" "$@" >"$log" 2>&1
 }
 
@@ -546,7 +583,10 @@ STOCK_PATHS=(-DCMAKE_INSTALL_PREFIX=/usr -DKDE_INSTALL_LIBEXECDIR=lib)
 RELATIVE_RPATH=-DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
 
 step_build() {
-    local run=$1 started
+    local run=$1 started vulkan=$work/deps/vulkan-headers/include
+    if [[ $handoff_mode == system && ! -d $work/deps ]]; then
+        vulkan=$stock_prefix/usr/include
+    fi
     started=$(now)
     setup_ccache "$run"
     cmake_build "$run" kscreenlocker -DCMAKE_INSTALL_PREFIX="$final_prefix" -DBUILD_TESTING=OFF &&
@@ -556,7 +596,7 @@ step_build() {
     cmake_build "$run" plasma-workspace "${STOCK_PATHS[@]}" "$RELATIVE_RPATH" -DBUILD_TESTING=ON &&
         compile "$run" plasma-workspace --target "${TARGETS_plasma_workspace[@]}" ||
         fail "build failed: plasma-workspace (log $run/logs/build-plasma-workspace.log)"
-    cmake_build "$run" kwin "${STOCK_PATHS[@]}" "$RELATIVE_RPATH" -DBUILD_TESTING=ON -DVulkan_INCLUDE_DIR="$work/deps/vulkan-headers/include" &&
+    cmake_build "$run" kwin "${STOCK_PATHS[@]}" "$RELATIVE_RPATH" -DBUILD_TESTING=ON -DVulkan_INCLUDE_DIR="$vulkan" &&
         compile "$run" kwin --target "${TARGETS_kwin[@]}" ||
         fail "build failed: kwin (log $run/logs/build-kwin.log)"
     event "build $run_id: built in $(($(now) - started)) s"
@@ -571,14 +611,20 @@ locker_lib() { echo "$1/dest$final_prefix/lib"; }
 step_wallpaper_data() {
     local run=$1 pkgdir=$run/build/plasma-workspace/share/plasma/wallpapers/org.kde.image
     mkdir -p "$pkgdir"
-    cp -a /usr/share/plasma/wallpapers/org.kde.image/. "$pkgdir/"
+    cp -a "$stock_prefix/usr/share/plasma/wallpapers/org.kde.image/." "$pkgdir/"
     cp "$run/src/plasma-workspace/wallpapers/image/imagepackage/contents/ui/"{main,ImageStackView}.qml "$pkgdir/contents/ui/"
 }
 
 # Short on purpose: the tests create Wayland and KIO sockets below TMPDIR, and
 # a Unix socket path is limited to 107 bytes. Run and cache directories are
 # too long. Only the tests' throwaway session lives here, never state.
-test_tmp() { echo "${XDG_RUNTIME_DIR:-/run/user/$UID}/ph-t"; }
+test_tmp() {
+    if [[ ${handoff_mode:-user} == system ]]; then
+        echo "$system_runtime/ph-t"
+    else
+        echo "${XDG_RUNTIME_DIR:-/run/user/$UID}/ph-t"
+    fi
+}
 
 check_test_tmp() {
     local longest
@@ -720,7 +766,7 @@ gate_variant() {
 startup_or_gating_variant() {
     local envs=(LOCK_TEST_PRIVATE=1)
     case $2 in
-    private-image*) envs+=("LOCK_TEST_WALLPAPER_IMAGE=$TEST_IMAGE") ;;
+    private-image*) envs+=("LOCK_TEST_WALLPAPER_IMAGE=$stock_prefix$TEST_IMAGE") ;;
     esac
     case $2 in
     *-startup-wallpaper) envs+=("KWIN_LOGIN_VM_WALLPAPER=$3") ;;
@@ -738,13 +784,15 @@ startup_wallpaper_source() {
         echo "$cur/wallpaper.jpg"
     elif [[ -r $WALLPAPER_SEED ]]; then
         echo "$WALLPAPER_SEED"
+    elif [[ $handoff_mode == system && -r $stock_prefix$TEST_IMAGE ]]; then
+        echo "$stock_prefix$TEST_IMAGE"
     fi
 }
 
-# Copies exactly the tested files into builds/<id>.tmp, checks them under the
-# guard's environment, writes the metadata, then renames to builds/<id>.
+# Copies the tested files, checks them under the guard's environment, and
+# renames the completed build into the staging or install directory.
 step_stage() {
-    local run=$1 tmp=$opt/builds/$run_id.tmp final=$opt/builds/$run_id
+    local run=$1 tmp=$build_output/$run_id.tmp final=$final_prefix
     local kb=$run/build/kwin/bin pb=$run/build/plasma-workspace/bin ll wallpaper problems f
     ll=$(locker_lib "$run")
     make_writable_and_remove "$tmp"
@@ -801,10 +849,13 @@ step_stage() {
     cp "$run/TESTS" "$tmp/TESTS"
     desired_key "$tmp/STAMP" >"$tmp/KEY"
     config_hash >"$tmp/CONFIG"
-    (cd "$tmp" && find . -type f ! -name MANIFEST -print0 | sort -z | xargs -0 sha256sum >MANIFEST)
-    chmod -R a-w "$tmp"
-    make_writable_and_remove "$final"
-    mv -T "$tmp" "$final"
+    if [[ $handoff_mode == system ]]; then
+        system_helper manifest "$tmp" || fail "cannot write staging MANIFEST; see $run/logs/step-stage.log"
+    else
+        (cd "$tmp" && find . -type f ! -name MANIFEST -print0 | sort -z | xargs -0 sha256sum >MANIFEST)
+        chmod -R a-w "$tmp"
+        make_writable_and_remove "$final"
+    fi
 }
 
 # RUNPATH/RPATH entries of staged ELF files that point anywhere but the system,
@@ -868,10 +919,16 @@ gc() {
 }
 
 run_pipeline() {
-    local run step kv qv
+    local run step kv qv stamp
     kv=$(upstream_version kwin || echo none)
     qv=$(upstream_version qt6-base || echo none)
-    run_id=$(date +%Y%m%dT%H%M%S)-plasma$kv-qt$qv-${run_key:0:8}
+    stamp=$(date +%Y%m%dT%H%M%S)
+    build_output=$opt/builds
+    if [[ $handoff_mode == system ]]; then
+        stamp=$(date +%Y%m%dT%H%M%S%N)
+        build_output=$staging
+    fi
+    run_id=$stamp-plasma$kv-qt$qv-${run_key:0:8}
     run=$work/runs/$run_id
     final_prefix=$opt/builds/$run_id
     fail_reason= fail_kind=failed
@@ -899,10 +956,24 @@ run_pipeline() {
     done
     # An update during the run makes the result stale (D: re-check).
     local diff
-    if ! diff=$(stamp_diff "$opt/builds/$run_id") || [[ $(desired_key) != "$run_key" ]]; then
-        make_writable_and_remove "$opt/builds/$run_id"
+    if ! diff=$(stamp_diff "$build_output/$run_id.tmp") || [[ $(desired_key) != "$run_key" ]]; then
+        make_writable_and_remove "$build_output/$run_id.tmp"
         say "maint: packages changed during the build ($diff); result discarded, will retry"
+        if [[ $handoff_mode == system ]]; then
+            system_build_failure "packages changed during the build ($diff); result discarded"
+        fi
         return 2
+    fi
+    mv -T "$build_output/$run_id.tmp" "$build_output/$run_id"
+    if [[ $handoff_mode == system ]]; then
+        persist_logs "$run"
+        rm -f "$state/failed/$run_key"
+        say "build: staged $run_id"
+        local old
+        for old in "$staging"/* "$work"/runs/*; do
+            [[ ${old##*/} == "$run_id" ]] || make_writable_and_remove "$old"
+        done
+        return 0
     fi
     switch_to "$run_id"
     persist_logs "$run"
@@ -928,8 +999,11 @@ persist_logs() {
 finish_failure() {
     local run=$1
     persist_logs "$run"
-    make_writable_and_remove "$opt/builds/$run_id.tmp"
+    make_writable_and_remove "$build_output/$run_id.tmp"
     say "maint: $run_id failed: $fail_reason"
+    if [[ $handoff_mode == system ]]; then
+        system_build_failure "$fail_reason"
+    fi
     if [[ $fail_kind == retry ]]; then
         notify_state failure "retry:$fail_reason" "Rebuild postponed: $fail_reason. Will retry."
         return
@@ -1024,32 +1098,28 @@ cmd_maint() {
         esac
         shift
     done
-    # Builds must yield to the session. Per-process niceness is not enough on
-    # CachyOS: ananicy-cpp renices every bash process to -4 and compilers
-    # inherit it. A cgroup with CPUWeight=idle is not overridden. The service
-    # unit sets it; a manual run re-executes itself in a transient scope.
-    if [[ ${PH_NO_NICE:-0} != 1 && ${PH_SCOPED:-0} != 1 ]] &&
-        ! grep -q 'plasma-handoff-maint\.service' /proc/self/cgroup 2>/dev/null; then
-        local args=()
-        ((force)) && args+=(--force)
-        ((dry)) && args+=(--dry-run)
-        PH_SCOPED=1 exec systemd-run --user --scope --quiet --collect \
-            -p CPUWeight=idle -p IOWeight=1 -p MemoryHigh=16G \
-            nice -n 19 ionice -c 3 "$0" maint "${args[@]}"
+    mkdir -p "$state"
+    if [[ $handoff_mode == system ]]; then
+        mkdir -p "$staging"
+    else
+        mkdir -p "$opt/builds"
     fi
-    mkdir -p "$state" "$opt/builds"
     exec 9>"$state/maint.lock"
     flock -n 9 || { echo "another maint run is active"; return 0; }
     wait_pacman_idle || { say "maint: package manager busy; will retry later"; return 0; }
 
-    greeter_check
+    if [[ $handoff_mode == user ]]; then
+        greeter_check
+    fi
 
     if cur=$(current_build); then
         if ! diff=$(stamp_diff "$cur"); then
             stamp_ok=0
             notify_state update "$diff" "Package update detected ($(tr '\n' ';' <<<"$diff" | sed 's/;$//')). The next login uses stock Plasma until a tested rebuild is installed."
         fi
-        check_linkage "$cur"
+        if [[ $handoff_mode == user ]]; then
+            check_linkage "$cur"
+        fi
     fi
     run_key=$(desired_key)
     if [[ -n ${cur:-} && $stamp_ok == 1 && $(cat "$cur/KEY" 2>/dev/null) == "$run_key" ]] && ((!force)); then
@@ -1063,7 +1133,11 @@ cmd_maint() {
     fi
     local held
     if ((!force)) && held=$(held_build); then
-        echo "inputs held since the rollback from $held; not rebuilding until they change (maint --force overrides)"
+        if [[ $handoff_mode == system ]]; then
+            echo "inputs held since the rollback from $held; will rebuild when they change"
+        else
+            echo "inputs held since the rollback from $held; not rebuilding until they change (maint --force overrides)"
+        fi
         return 0
     fi
     if ((dry)); then
@@ -1076,7 +1150,7 @@ cmd_maint() {
         fi
         return 0
     fi
-    if ! on_ac; then
+    if ! build_on_battery && ! on_ac; then
         notify_state ac waiting "Rebuild waiting for AC power. The session stays on its current choice; retry every 30 minutes."
         say "maint: on battery; rebuild deferred"
         return 0
@@ -1103,7 +1177,7 @@ check_linkage() {
 }
 
 guard_says() {
-    PH_GUARD_DRY_RUN=1 PH_TEST="${PH_TEST:-0}" PH_OPT="$opt" PH_STATE="$state" PH_CONFIG="$config" \
+    PLASMA_HANDOFF_MODE="$handoff_mode" PH_GUARD_DRY_RUN=1 PH_TEST="${PH_TEST:-0}" PH_OPT="${PH_OPT:-$opt}" PH_STATE="$state" PH_CONFIG="${PH_CONFIG:-$config}" \
         PH_PACMAN_LOCAL="$pacman_local" PH_PACMAN_LOCK="$pacman_lock" PH_UNIT_DIR="${PH_UNIT_DIR:-/usr/lib/systemd/user}" \
         PH_RUNTIME="$runtime" PH_SYSTEMCTL="$systemctl_cmd" sh "$guard" "$1" 2>/dev/null || echo "guard error"
 }
@@ -1155,9 +1229,14 @@ cmd_status() {
 
 cmd_rollback() {
     local cur prev
-    mkdir -p "$state"
-    exec 9>"$state/maint.lock"
-    flock -n 9 || { echo "a maint run is active; try again later" >&2; return 1; }
+    if [[ $handoff_mode == system ]]; then
+        require_root rollback
+        lock_publication
+    else
+        mkdir -p "$state"
+        exec 9>"$state/maint.lock"
+        flock -n 9 || { echo "a maint run is active; try again later" >&2; return 1; }
+    fi
     prev=$(previous_build) || { echo "no previous build to roll back to" >&2; return 1; }
     cur=$(current_build) || { echo "no current build" >&2; return 1; }
     [[ -d $prev ]] || { echo "previous build $prev is missing" >&2; return 1; }
@@ -1165,20 +1244,137 @@ cmd_rollback() {
     ln -sfn "builds/${cur##*/}" "$opt/.previous.new"
     mv -T "$opt/.current.new" "$opt/current"
     mv -T "$opt/.previous.new" "$opt/previous"
-    say "rollback: current ${prev##*/}, previous ${cur##*/} (takes effect at next login)"
+    rollback_notice "rollback: current ${prev##*/}, previous ${cur##*/} (takes effect at next login)"
     # Without a hold, the next maint run would rebuild the rejected inputs and
     # switch to them again. Builds from identical inputs need none.
     release_hold
     if [[ -r $cur/CONFIG ]] &&
         ! { cmp -s "$cur/CONFIG" "$prev/CONFIG" && cmp -s "$cur/STAMP" "$prev/STAMP"; }; then
-        mkdir -p "$state/held"
-        cp "$cur/STAMP" "$cur/CONFIG" "$state/held/"
-        chmod u+w "$state/held/STAMP" "$state/held/CONFIG"
-        echo "${cur##*/}" >"$state/held/BUILD"
-        held_build >/dev/null &&
-            say "rollback: holding the inputs of ${cur##*/}; maint will not rebuild them until they change (maint --force overrides)"
+        mkdir -p "$hold_dir"
+        cp "$cur/STAMP" "$cur/CONFIG" "$hold_dir/"
+        chmod u+w "$hold_dir/STAMP" "$hold_dir/CONFIG"
+        echo "${cur##*/}" >"$hold_dir/BUILD"
+        if held_build >/dev/null; then
+            if [[ $handoff_mode == system ]]; then
+                echo "rollback: holding the inputs of ${cur##*/} until they change"
+            else
+                say "rollback: holding the inputs of ${cur##*/}; maint will not rebuild them until they change (maint --force overrides)"
+            fi
+        fi
     fi
-    echo "next login, kwin: $(guard_says kwin)"
+    if [[ $handoff_mode == user ]]; then
+        echo "next login, kwin: $(guard_says kwin)"
+    fi
+}
+
+rollback_notice() {
+    if [[ $handoff_mode == system ]]; then echo "$*"; else say "$*"; fi
+}
+
+system_helper() { /usr/bin/python3 -I "$config_dir/system-publish.py" "$@"; }
+
+require_root() {
+    if [[ $(id -u) != 0 ]]; then
+        echo "plasma-handoff $1 requires root" >&2
+        exit 1
+    fi
+}
+
+# Serialize all changes to the published build pointers.
+lock_publication() {
+    local owner=0 actual group permissions
+    umask 022
+    if [[ ${PH_TEST:-0} == 1 ]]; then
+        owner=${PH_ROOT_UID:-0}
+        mkdir -p -- "$opt"
+    elif [[ ! -e $opt && ! -L $opt ]]; then
+        install -d -o root -g root -m 0755 -- "$opt"
+    fi
+    read -r actual group permissions < <(stat -c '%u %g %a' -- "$opt")
+    if [[ ! -d $opt || -L $opt || $actual != "$owner" || ( ${PH_TEST:-0} != 1 && $group != 0 ) ]] ||
+        ((8#$permissions & 06022)); then
+        echo "unsafe system state directory: $opt" >&2
+        exit 1
+    fi
+    exec 9>"$opt/.publish.lock"
+    flock 9
+}
+
+build_on_battery() {
+    [[ $handoff_mode == system && -r $config/plasma-handoff.conf ]] || return 1
+    [[ $(sed -n 's/^build_on_battery=\(yes\|no\)$/\1/p' "$config/plasma-handoff.conf" | tail -n 1) == yes ]]
+}
+
+# The system service's privileged stop hook can report a failed build even
+# though its build account only writes to cache and runtime directories.
+system_build_failure() {
+    local tmp
+    [[ -d $system_runtime ]] || return 0
+    tmp=$(mktemp -- "$system_runtime/.build-failure.XXXXXX") || return 0
+    printf '%s\n%s\n%s\n' "${INVOCATION_ID:-}" "$run_id" "$1" >"$tmp"
+    mv -fT -- "$tmp" "$system_runtime/build-failure"
+}
+
+cmd_build() {
+    (($# == 0)) || { echo 'usage: plasma-handoff build' >&2; return 2; }
+    if [[ $(id -u) == 0 ]]; then
+        # systemctl start waits for the oneshot and its ExecStartPost.
+        exec "$systemctl_cmd" start plasma-handoff-build.service
+    fi
+    if [[ ${PH_TEST:-0} != 1 && $(id -un) != plasma-handoff ]]; then
+        echo 'plasma-handoff build must run as the plasma-handoff service user' >&2
+        return 1
+    fi
+    state=$work/state
+    cmd_maint
+}
+
+cmd_publish() {
+    require_root publish
+    local action=publish root_uid=0
+    case $#:${1:-} in
+        0:) ;;
+        1:--build-failed)
+            [[ ${SERVICE_RESULT:-success} != success ]] || return 0
+            # A successful ExecStart with a failed publish already has a report.
+            [[ ${SERVICE_RESULT:-}:${EXIT_CODE:-}:${EXIT_STATUS:-} != exit-code:exited:0 ]] || return 0
+            action=build-failed
+            ;;
+        *) echo 'usage: plasma-handoff publish' >&2; return 2 ;;
+    esac
+    lock_publication
+    if [[ ${PH_TEST:-0} == 1 ]]; then root_uid=${PH_ROOT_UID:-0}; fi
+    system_helper "$action" "$opt" "$work" "$system_runtime" "$pacman_local" "$pacman_lock" "$root_uid" "${FIXED_GATE[@]}"
+}
+
+cmd_toggle() {
+    require_root "$1"
+    umask 022
+    if [[ $1 == disable ]]; then
+        rm -f -- "$config/enabled"
+        return
+    fi
+    mkdir -p -- "$config"
+    local marker
+    marker=$(mktemp -- "$config/.enabled.XXXXXX")
+    chmod 644 -- "$marker"
+    mv -fT -- "$marker" "$config/enabled"
+}
+
+cmd_system_status() {
+    if [[ -r $opt/status ]]; then
+        cat "$opt/status"
+    else
+        echo 'last result: no build result recorded'
+        echo 'last failure: none'
+    fi
+    if [[ -e $config/enabled ]]; then echo 'enabled: yes'; else echo 'enabled: no'; fi
+    echo "current:  $( (current_build || echo none) | sed 's|.*/||')"
+    echo "previous: $( (previous_build || echo none) | sed 's|.*/||')"
+    local role
+    for role in kwin plasmashell; do
+        echo "next login, $role: $(guard_says "$role")"
+    done
 }
 
 cmd_reset() {
@@ -1276,9 +1472,19 @@ cmd_greeter() {
     echo "greeter check done"
 }
 
-if [[ -n ${PH_HOOKS:-} ]]; then
+if [[ ${PH_TEST:-0} == 1 && -n ${PH_HOOKS:-} ]]; then
     # shellcheck disable=SC1090
     source "$PH_HOOKS"
+fi
+
+if [[ $handoff_mode == system ]]; then
+    case ${1:-status} in
+        build) shift; cmd_build "$@"; exit ;;
+        publish) shift; cmd_publish "$@"; exit ;;
+        enable | disable) cmd_toggle "$1"; exit ;;
+        status) cmd_system_status; exit ;;
+        maint) echo 'use plasma-handoff build in system mode' >&2; exit 2 ;;
+    esac
 fi
 
 case ${1:-status} in

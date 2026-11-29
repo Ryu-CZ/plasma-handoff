@@ -29,6 +29,12 @@ plasmashell)
     ;;
 esac
 
+mode=user
+script=$(/usr/bin/readlink -f -- "$0" 2>/dev/null)
+if [ "${script%/*}" = /usr/lib/plasma-handoff ] || [ "${PLASMA_HANDOFF_MODE:-}" = system ]; then
+    mode=system
+fi
+
 # Paths can be redirected for the self-tests only.
 if [ "${PH_TEST:-0}" = 1 ]; then
     opt=${PH_OPT:?}
@@ -49,6 +55,22 @@ else
     unit_dir=/usr/lib/systemd/user
     runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/plasma-handoff
     systemctl=systemctl
+fi
+user_config=$config
+readlink_cmd=readlink
+if [ "$mode" = system ]; then
+    if [ "${PH_TEST:-0}" = 1 ]; then
+        opt=${PH_SYSTEM_LIB:?}
+        config=${PH_SYSTEM_CONFIG:?}
+        root_uid=${PH_ROOT_UID:-0}
+        stat_cmd=stat
+    else
+        opt=/var/lib/plasma-handoff
+        config=/etc/plasma-handoff
+        root_uid=0
+        stat_cmd=/usr/bin/stat
+        readlink_cmd=/usr/bin/readlink
+    fi
 fi
 
 log() {
@@ -111,10 +133,17 @@ stock() {
 # Each check calls `stock "<reason>" "$@"` on failure.
 
 [ -e "$config/disabled" ] && stock "kill switch $config/disabled present" "$@"
+if [ "$mode" = system ]; then
+    [ -e "$user_config/disabled" ] && stock "kill switch $user_config/disabled present" "$@"
+    if [ "${PH_TEST:-0}" != 1 ] && [ -e "$HOME/.config/plasma-handoff/disabled" ]; then
+        stock "kill switch $HOME/.config/plasma-handoff/disabled present" "$@"
+    fi
+    [ -e "$config/enabled" ] || stock "system handoff is disabled ($config/enabled missing)" "$@"
+fi
 [ -e "$config/simulate-stale" ] && stock "simulated stale package ($config/simulate-stale)" "$@"
 [ -e "$pacman_lock" ] && stock "package update in progress ($pacman_lock)" "$@"
 
-# User settings, one "key=on" or "key=off" per line. A missing file or key
+# Settings, one "key=value" per line. A missing file or feature key
 # means on. A file that cannot be read in full means stock.
 lock=on startup_wallpaper=on
 conf=$config/plasma-handoff.conf
@@ -125,10 +154,39 @@ if [ -e "$conf" ]; then
         '' | '#'*) ;;
         lock=on | lock=off) lock=${line#*=} ;;
         startup_wallpaper=on | startup_wallpaper=off) startup_wallpaper=${line#*=} ;;
+        build_on_battery=yes | build_on_battery=no)
+            [ "$mode" = system ] || stock "unknown setting '$line' in $conf" "$@"
+            ;;
         *) stock "unknown setting '$line' in $conf" "$@" ;;
         esac
     done <"$conf"
 fi
+
+trusted_node() {
+    [ ! -L "$1" ] || return 1
+    metadata=$("$stat_cmd" -c '%u %a' -- "$1" 2>/dev/null) || return 1
+    [ "${metadata%% *}" = "$root_uid" ] || return 1
+    permissions=${metadata#* }
+    [ "$((0$permissions & 0022))" -eq 0 ]
+}
+
+trusted_directories() {
+    directory=$1
+    while :; do
+        [ -d "$directory" ] && trusted_node "$directory" || return 1
+        [ "$directory" = "$opt" ] && return 0
+        directory=${directory%/*}
+    done
+}
+
+trusted_build_file() {
+    resolved=$("$readlink_cmd" -e -- "$1" 2>/dev/null) || return 1
+    case $resolved in
+        "$build"/*) ;;
+        *) return 1 ;;
+    esac
+    [ -f "$resolved" ] && trusted_node "$resolved" && trusted_directories "${resolved%/*}"
+}
 
 # The plasmashell guard follows the kwin decision of the running kwin
 # invocation. A patched decision is only followed if that build still passes
@@ -156,7 +214,7 @@ fi
 
 if [ -z "$build" ]; then
     [ -L "$opt/current" ] || stock "no installed build ($opt/current missing)" "$@"
-    build=$(readlink -f "$opt/current" 2>/dev/null) || stock "cannot resolve $opt/current" "$@"
+    build=$("$readlink_cmd" -f -- "$opt/current" 2>/dev/null) || stock "cannot resolve $opt/current" "$@"
 fi
 case $build in
 "$opt"/builds/*) ;;
@@ -167,10 +225,22 @@ case $id in
 '' | *.tmp | .*) stock "build id '$id' is not a finished build" "$@" ;;
 esac
 [ -d "$build" ] || stock "build $build missing" "$@"
+program=$build/bin/$patched_prog
+if [ "$mode" = system ]; then
+    [ "$build" = "$opt/builds/$id" ] && trusted_directories "$build" ||
+        stock "build $id: unsafe ownership or permissions on build directory" "$@"
+    trusted_directories "$build/bin" && trusted_build_file "$program" ||
+        stock "build $id: unsafe ownership, permissions or target for bin/$patched_prog" "$@"
+    program=$resolved
+    for f in STAMP ENV LAYOUT; do
+        [ -e "$build/$f" ] || continue
+        trusted_build_file "$build/$f" || stock "build $id: unsafe $f" "$@"
+    done
+fi
 for f in STAMP ENV "bin/$patched_prog" lib; do
     [ -e "$build/$f" ] || stock "build $id lacks $f" "$@"
 done
-[ -x "$build/bin/$patched_prog" ] || stock "build $id: bin/$patched_prog not executable" "$@"
+[ -x "$program" ] || stock "build $id: bin/$patched_prog not executable" "$@"
 [ -e "$state/unusable/$id" ] && stock "build $id marked unusable: $(head -n 1 "$state/unusable/$id" 2>/dev/null)" "$@"
 
 # Every gated package must be installed at exactly the recorded version.
@@ -276,5 +346,5 @@ fi
 
 record patched "$build" "build $id, all checks passed" ||
     log "warning: could not record decision in $runtime"
-log "patched: $build/bin/$patched_prog (build $id, attempt $((attempts + 1)))"
-exec "$build/bin/$patched_prog" "$@"
+log "patched: $program (build $id, attempt $((attempts + 1)))"
+exec "$program" "$@"

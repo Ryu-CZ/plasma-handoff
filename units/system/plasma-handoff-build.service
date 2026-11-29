@@ -1,0 +1,27 @@
+[Unit]
+Description=Build, test and publish the system Plasma handoff build
+
+[Service]
+Type=oneshot
+User=plasma-handoff
+ExecStart=/usr/lib/plasma-handoff/plasma-handoff build
+ExecStartPost=+/usr/lib/plasma-handoff/plasma-handoff publish
+ExecStopPost=+/usr/lib/plasma-handoff/plasma-handoff publish --build-failed
+CacheDirectory=plasma-handoff
+RuntimeDirectory=plasma-handoff
+RuntimeDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/udmabuf rw
+SupplementaryGroups=kvm
+Environment=LIBGL_ALWAYS_SOFTWARE=1
+Environment=KWIN_DRM_DEVICES=/dev/udmabuf
+Environment=HOME=/var/cache/plasma-handoff XDG_RUNTIME_DIR=/run/plasma-handoff LANG=C.UTF-8
+MemoryHigh=16G
+TasksMax=400
+TimeoutStartSec=4h
+# CacheDirectory and RuntimeDirectory are writable in ExecStart. The + hooks
+# publish and record failures outside the per-command filesystem sandbox.

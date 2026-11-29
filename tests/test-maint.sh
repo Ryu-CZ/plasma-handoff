@@ -545,12 +545,26 @@ touch "$HOME/settings"
 echo "Totals: 9 passed, 0 failed, 0 skipped"
 EOF
 chmod +x "$W/run/build/plasma-workspace/bin/testimagefrontend"
+cat >"$W/session.conf" <<EOF
+<busconfig>
+  <type>session</type>
+  <listen>unix:abstract=plasma-handoff-test-${T##*/}</listen>
+  <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy>
+</busconfig>
+EOF
+cat >"$W/bin/dbus-run-session" <<EOF
+#!/bin/sh
+exec /usr/bin/dbus-run-session --config-file="$W/session.conf" "\$@"
+EOF
+chmod +x "$W/bin/dbus-run-session"
 image_test() {
     (
         eval "$(sed -n '/^run_variant() {/,/^}/p' "$tool")"
-        eval "$(grep -E '^(locker_lib|test_tmp)\(\) ' "$tool")"
+        eval "$(grep '^locker_lib() ' "$tool")"
+        eval "$(sed -n '/^test_tmp() {/,/^}/p' "$tool")"
         final_prefix=/unused TEST_TIMEOUT=30 IMAGEFRONTEND_PASSED=9
         export XDG_RUNTIME_DIR=$W/runtime DBUS_SESSION_BUS_ADDRESS=unix:path=$W/desktop-bus
+        export PATH=$W/bin:$PATH
         run_variant "$W/run" imagefrontend imagefrontend
     )
 }
