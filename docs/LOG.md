@@ -4,6 +4,21 @@ Dated results, newest first. Current state is in the [README](../README.md).
 
 ## 2026-11-29
 
+### Local greeter patches: r20.g8324b9c VM 23 of 23
+
+A login theme built from patched plasma-login-manager source sets its own
+programs with `70-` drop-ins. They beat the packaged `50-` ones, so the logout
+wallpaper ran without the logout patch. Fix (`7599bba`): local patches in
+`/etc/plasma-handoff/patches/greeter/`, a published `plasma-login-greeter`
+when plasma-login-manager has local patches, `80-` greeter drop-ins, and
+greeter-start runs the theme's program when the build lacks its patches.
+VM (`8324b9c`): theme fallback, `add-patch` plus rebuild, cleanup. The extra
+greeter rebuild adds about 8 minutes.
+
+First live install (r17, session part only): login patched from
+`/var/lib/plasma-handoff/builds`, startup image from the user file, lock
+wallpaper identity granted, no black frame.
+
 ### Release candidate r17.g3a7ed67: VM 20 of 20
 
 The package given for the first real install (adds the splash theme and the
