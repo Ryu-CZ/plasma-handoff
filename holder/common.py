@@ -1,5 +1,6 @@
 """Policy shared by the greeter launcher and the logout holder."""
 
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -10,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 APP = HERE.parent
 # -I omits the script directory. Use the package's own publisher checks.
 sys.path.insert(0, str(APP if (APP / "publish.py").is_file() else APP / "lib"))
-from publish import Rejected, check_packages, directory, finished_id, read_regular
+from publish import Rejected, check_packages, directory, finished_id, parse_manifest, read_regular
 
 
 TEST = os.environ.get("PH_TEST") == "1"
@@ -22,6 +23,8 @@ PACMAN_LOCK = Path(os.environ["PH_PACMAN_LOCK"] if TEST else "/var/lib/pacman/db
 ROOT_UID = int(os.environ.get("PH_ROOT_UID", "0")) if TEST else 0
 REQUIRED_PACKAGES = {"kwin", "qt6-wayland", "plasma-login-manager"}
 COPIES = ("kwin_wayland", "libkwin.so.6", "plasma-login-wallpaper")
+GREETER_COPY = "plasma-login-greeter"
+PATCH_COMPONENTS = {"kwin", "plasma-login-manager"}
 
 
 def require_enabled():
@@ -67,6 +70,27 @@ def published_build():
             raise Rejected(f"missing or unusable greeter copy: {name}")
     check_packages(build, PACMAN_LOCAL, PACMAN_LOCK, REQUIRED_PACKAGES, "PACKAGES")
     return build
+
+
+def local_patch_components(build):
+    metadata = build / "LOCAL_PATCHES"
+    manifest = build / "MANIFEST"
+    # Older bundles predate LOCAL_PATCHES.
+    if not metadata.exists() and not manifest.exists():
+        return set()
+    with directory(build) as parent:
+        entries = parse_manifest(read_regular(parent, "MANIFEST", 16 * 1024 * 1024))
+        if "LOCAL_PATCHES" not in entries and not metadata.exists():
+            return set()
+        data = read_regular(parent, "LOCAL_PATCHES", 128)
+    actual = hashlib.sha256(data).hexdigest(), stat.S_IMODE(metadata.stat().st_mode)
+    if actual != entries.get("LOCAL_PATCHES"):
+        raise Rejected("LOCAL_PATCHES does not match MANIFEST")
+    lines = data.decode("ascii").splitlines()
+    components = set(lines)
+    if components - PATCH_COMPONENTS or len(components) != len(lines):
+        raise Rejected("invalid LOCAL_PATCHES component list")
+    return components
 
 
 def checked_linkage(build, copies, env):

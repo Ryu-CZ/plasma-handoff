@@ -70,6 +70,7 @@ chmod +x "$stock"/* "$W/bin"/*
 cp "$W/bin/systemctl" "$stock/systemctl"
 fake_prog "$stock/kwin_wayland" stock-kwin
 fake_prog "$stock/plasma-login-wallpaper" stock-wallpaper
+fake_prog "$PH_STOCK_PREFIX/usr/lib/plasma-login-greeter" stock-greeter
 fake_prog "$stock/vendor-wallpaper" vendor-wallpaper
 fake_prog "$stock/startplasma-login-wayland" stock-starter
 printf '[Service]\nExecStart=/usr/bin/kwin_wayland %s\n' "$kwin_defaults" >"$kwin_unit"
@@ -79,6 +80,7 @@ ExecStart=/usr/bin/vendor-wallpaper --vendor "with spaces"
 [Install]
 ExecStart=/usr/bin/invalid
 EOF
+printf '[Service]\nExecStart=/usr/lib/plasma-login-greeter\n' >"$systemd/plasma-login.service"
 fake_prog "$build/kwin_wayland" patched-kwin
 printf 'echo "ENV XDG_CONFIG_DIRS=$XDG_CONFIG_DIRS"\n' >>"$build/kwin_wayland"
 fake_prog "$build/plasma-login-wallpaper" patched-wallpaper
@@ -175,8 +177,83 @@ expect_contains "$(cat "$FAKE_COMMANDS")" "ldd -r $build/libkwin.so.6 $build"
 expect_not_contains "$(FAKE_PLUGIN=other KWIN_LOGIN_VM_WALLPAPER=original start kwin)" 'ENV KWIN_LOGIN_VM_WALLPAPER='
 output=$(start wallpaper --probe)
 expect_contains "$output" "greeter-start[wallpaper]: patched: $build/plasma-login-wallpaper"
-expect_contains "$output" 'RAN patched-wallpaper --probe'
+expect_contains "$output" 'RAN patched-wallpaper --vendor with spaces --probe'
 expect_contains "$(cat "$FAKE_COMMANDS")" "ldd -r $build/plasma-login-wallpaper $build"
+
+t drop-in-merge
+wall_unit=plasma-wallpaper.service
+etc_wall=$PH_STOCK_PREFIX/etc/systemd/user/$wall_unit.d
+run_wall=$PH_STOCK_PREFIX/run/systemd/user/$wall_unit.d
+lib_wall=$systemd/$wall_unit.d
+mkdir -p "$etc_wall" "$run_wall" "$lib_wall"
+fake_prog "$PH_STOCK_PREFIX/usr/local/lib/mytheme/plasma-login-wallpaper" mytheme-wallpaper
+printf '[Service]\nExecStart=/bad/usr-lib\n' >"$lib_wall/70-mytheme.conf"
+printf '[Service]\nExecStart=/bad/run\n' >"$run_wall/70-mytheme.conf"
+printf '[Service]\nExecStart=\nExecStart=/usr/local/lib/mytheme/plasma-login-wallpaper "with spaces"\n' >"$etc_wall/70-mytheme.conf"
+printf '[Service]\nExecStart=/bad/earlier\n' >"$lib_wall/60-earlier.conf"
+printf '[Service]\nExecStart=/bad/shadowed-by-run\n' >"$lib_wall/75-unrelated.conf"
+printf '[Service]\nEnvironment=THEME=1\n' >"$run_wall/75-unrelated.conf"
+cp "$repo/units/user-system/$wall_unit.d/80-plasma-handoff.conf" "$lib_wall/"
+printf '[Service]\nExecStart=/bad/not-a-conf\n' >"$etc_wall/90-ignore.txt"
+: >"$FAKE_COMMANDS"
+output=$(start wallpaper --probe)
+wall_notice="$etc_wall/70-mytheme.conf overrides the program and the build has no local plasma-login-manager patches; running $PH_STOCK_PREFIX/usr/local/lib/mytheme/plasma-login-wallpaper"
+expect_contains "$output" "$wall_notice"
+expect_contains "$output" 'RAN mytheme-wallpaper with spaces --probe'
+expect_not_contains "$(cat "$FAKE_COMMANDS")" 'ldd'
+expect_eq "$(grep -Fc -- "$wall_notice" "$FAKE_COMMANDS")" 1
+
+t drop-in-multiple-and-unparseable
+late=$run_wall/79-later.conf
+for invalid in '/usr/bin/vendor-wallpaper' '/usr/bin/vendor-wallpaper "a;b"' '/usr/bin/vendor-wallpaper "$THEME"' '/usr/bin/vendor-wallpaper "%n"' '/usr/bin/vendor-wallpaper a\ b' '/usr/local/lib/mytheme/greeter-start'; do
+    ln -sfn "$launcher" "$PH_STOCK_PREFIX/usr/local/lib/mytheme/greeter-start"
+    printf '[Service]\nExecStart=%s\n' "$invalid" >"$late"
+    if [[ $invalid != /usr/bin/vendor-wallpaper ]]; then sed -i '1a ExecStart=' "$late"; fi
+    output=$(start wallpaper)
+    expect_contains "$output" 'could not parse plasma-wallpaper.service ExecStart'
+    expect_contains "$output" 'RAN stock-wallpaper'
+done
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/vendor-wallpaper --from-run\n' >"$late"
+expect_contains "$(start wallpaper)" 'RAN patched-wallpaper --from-run'
+rm -- "$late"
+
+t greeter-and-local-patch-policy
+expect_contains "$(start greeter)" 'RAN stock-greeter'
+greeter_dropin=$PH_STOCK_PREFIX/etc/systemd/user/plasma-login.service.d
+kwin_dropin=$PH_STOCK_PREFIX/etc/systemd/user/plasma-login-kwin_wayland.service.d
+mkdir -p "$greeter_dropin" "$kwin_dropin"
+fake_prog "$PH_STOCK_PREFIX/usr/local/lib/mytheme/plasma-login-greeter" mytheme-greeter
+fake_prog "$PH_STOCK_PREFIX/usr/local/lib/mytheme/kwin_wayland" mytheme-kwin
+printf '[Service]\nExecStart=\nExecStart=/usr/local/lib/mytheme/plasma-login-greeter\n' >"$greeter_dropin/70-mytheme.conf"
+printf '[Service]\nExecStart=\nExecStart=/usr/local/lib/mytheme/kwin_wayland --from-mytheme\n' >"$kwin_dropin/70-mytheme.conf"
+output=$(root_ph greeter enable)
+expect_eq "$?" 0
+expect_contains "$output" "$wall_notice"
+expect_contains "$output" "$greeter_dropin/70-mytheme.conf overrides the program"
+expect_contains "$output" "$kwin_dropin/70-mytheme.conf overrides the program and the build has no local kwin patches"
+expect_contains "$(start greeter --probe)" 'RAN mytheme-greeter --probe'
+expect_contains "$(start kwin)" 'RAN mytheme-kwin --from-mytheme'
+
+fake_prog "$build/plasma-login-greeter" patched-greeter
+printf 'kwin\nplasma-login-manager\n' >"$build/LOCAL_PATCHES"
+python3 -I "$repo/lib/publish.py" manifest "$build"
+output=$(root_ph greeter enable)
+expect_eq "$?" 0
+expect_not_contains "$output" 'overrides the program'
+expect_contains "$(start wallpaper --probe)" 'RAN patched-wallpaper with spaces --probe'
+expect_contains "$(start greeter --probe)" 'RAN patched-greeter --probe'
+expect_contains "$(start kwin)" 'RAN patched-kwin --from-mytheme'
+expect_contains "$(cat "$FAKE_COMMANDS")" "ldd -r $build/plasma-login-greeter $build"
+printf 'kwin\n' >"$build/LOCAL_PATCHES"
+output=$(start wallpaper)
+expect_contains "$output" 'LOCAL_PATCHES does not match MANIFEST'
+expect_contains "$output" 'RAN mytheme-wallpaper'
+python3 -I "$repo/lib/publish.py" manifest "$build"
+expect_contains "$(start wallpaper)" "$wall_notice"
+rm -- "$build/"{MANIFEST,LOCAL_PATCHES,plasma-login-greeter} "$etc_wall/"{70-mytheme.conf,90-ignore.txt} \
+    "$greeter_dropin/70-mytheme.conf" "$kwin_dropin/70-mytheme.conf"
+rmdir "$etc_wall" "$greeter_dropin" "$kwin_dropin"
+rm -r -- "$run_wall" "$lib_wall"
 
 t vendor-kwin-arguments
 expect_contains "$(start kwin)" "RAN patched-kwin $kwin_defaults"

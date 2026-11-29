@@ -55,6 +55,13 @@ Expected: `patched: /var/lib/plasma-handoff/builds/…` for kwin and plasmashell
 
 Only after part A works for at least one login.
 
+If the login screen uses a theme built from patched plasma-login-manager
+source, export its changes as one patch against your installed version. Run
+`sudo plasma-handoff greeter add-patch plasma-login-manager mytheme.patch`
+and `sudo plasma-handoff build` before B2. Keep the theme's drop-ins as a
+fallback. The packaged `80-plasma-handoff.conf` drop-ins sort after a theme's
+`70-` drop-ins and use the rebuilt copies when they include the theme patches.
+
 | Step | Who | Command | Rollback |
 |---|---|---|---|
 | B1 | root | Remove v7 with its own bundle: `sudo bash <v7 bundle>/install.sh --restore` | `sudo bash <v7 bundle>/install.sh` |

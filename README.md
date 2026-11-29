@@ -31,7 +31,7 @@ flowchart LR
 |---|---|---|
 | Lock (blue) | The desktop goes black, then the greeter fades in | KWin draws a cached copy of each monitor's wallpaper under a transparent greeter from the first locked frame |
 | Sign-in (green) | Dark frames between the splash and the desktop | KWin shows the startup wallpaper from its first frame and keeps the closed splash until the desktop has painted. Plasmashell sends KSplash's "desktop" stage only after the wallpaper is painted, once per process |
-| Logout (amber) | Black between the desktop and the login screen | Not in this repo yet: a separate logout holder, to be added |
+| Logout (amber) | Black between the desktop and the login screen | The optional logout holder and patched login screen copies keep the desktop frame visible until the login screen takes over |
 
 ## How it works
 
@@ -122,6 +122,31 @@ Create `/etc/plasma-handoff/disabled` to force stock Plasma for everyone, or
 `~/.config/plasma-handoff/disabled` for your account. Remove the file to undo.
 If the desktop will not start, press **Ctrl+Alt+F3**, log in, and run
 `sudo plasma-handoff disable` before starting a new graphical session.
+
+## Login screen and local patches
+
+After a successful build, run `sudo plasma-handoff greeter enable` to enable
+the logout handoff. See [the migration guide](docs/MIGRATE.md#part-b-login-screen-and-logout-holder)
+if you use the v7 holder.
+
+If you built a login theme such as `mytheme` from patched
+plasma-login-manager source, export its changes as one patch against the
+installed plasma-login-manager version. Then run:
+
+```bash
+sudo plasma-handoff greeter add-patch plasma-login-manager mytheme.patch
+sudo plasma-handoff build
+```
+
+The build applies local patches after the packaged ones. The theme's own
+drop-ins can stay as the fallback. The packaged login screen drop-ins use
+`80-plasma-handoff.conf` so they sort after a theme's `70-` drop-ins.
+Without matching local patches, the launcher runs the theme's program.
+
+Local patches live in `/etc/plasma-handoff/patches/greeter/`, under
+`plasma-login-manager` or `kwin`. Use `plasma-handoff status` to list them
+and `sudo plasma-handoff greeter remove-patch plasma-login-manager mytheme.patch`
+to remove the example patch before rebuilding.
 
 ## Self-tests
 

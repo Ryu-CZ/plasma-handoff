@@ -13,6 +13,9 @@ post_upgrade() {
     if [ -d /run/systemd/system ]; then
         printf '%s\n' 'The pacman hook will queue a Plasma handoff rebuild check.'
     fi
+    if [ -f /etc/plasma-handoff/greeter-enabled ]; then
+        printf '%s\n' 'The login screen loads the packaged 80-plasma-handoff.conf files when its user manager starts again.'
+    fi
 }
 
 pre_remove() {

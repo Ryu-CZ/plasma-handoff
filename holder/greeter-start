@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Select a published greeter copy, or run the vendor program."""
+"""Select a published greeter copy, or run the effective unit command."""
 
 import os
 from pathlib import Path
@@ -10,13 +10,21 @@ from urllib.parse import unquote, urlsplit
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (COPIES, HERE, ROOT, Rejected, checked_linkage, published_build,
-                     require_enabled)
+from common import (COPIES, GREETER_COPY, HERE, ROOT, Rejected, checked_linkage,
+                     local_patch_components, published_build, require_enabled)
 
-KWIN_UNIT = "plasma-login-kwin_wayland.service"
 KWIN_FALLBACK = (str(ROOT / "usr/bin/kwin_wayland"), "--no-lockscreen",
                  "--no-global-shortcuts", "--no-kactivities",
                  "--inputmethod", "plasma-keyboard", "--locale1")
+ROLES = {
+    "kwin": ("plasma-login-kwin_wayland.service", KWIN_FALLBACK, "kwin", COPIES[:2]),
+    "wallpaper": ("plasma-wallpaper.service", (str(ROOT / "usr/bin/plasma-login-wallpaper"),),
+                  "plasma-login-manager", COPIES[2:]),
+    "greeter": ("plasma-login.service", (str(ROOT / "usr/lib/plasma-login-greeter"),),
+                "plasma-login-manager", (GREETER_COPY,)),
+}
+VENDOR_UNITS = ROOT / "usr/lib/systemd/user"
+DROP_IN_DIRS = (VENDOR_UNITS, ROOT / "run/systemd/user", ROOT / "etc/systemd/user")
 
 
 def log(message):
@@ -28,32 +36,72 @@ def log(message):
     print(message, file=sys.stderr, flush=True)
 
 
-def vendor_command(unit_name):
-    unit = ROOT / "usr/lib/systemd/user" / unit_name
-    try:
+def exec_starts(files, initial=()):
+    commands = list(initial)
+    for path in files:
         in_service = False
-        commands = []
-        for raw in unit.read_text().splitlines():
+        for raw in path.read_text().splitlines():
             line = raw.strip()
             if line.startswith("["):
                 in_service = line == "[Service]"
             key, separator, command = line.partition("=")
             if in_service and separator and key.rstrip() == "ExecStart":
                 if command.strip():
-                    commands.append(command)
+                    commands.append((command, path))
                 else:
                     commands.clear()
-        # Accept one literal command. Expansions and escapes require systemd.
-        if len(commands) != 1 or any(char in commands[0] for char in "$%\\"):
-            return None
-        command = commands[0]
+    return commands
+
+
+def literal_command(commands):
+    # Expansions, escapes and multiple commands require systemd.
+    if len(commands) != 1:
+        return None
+    command, path = commands[0]
+    if any(char in command for char in "$%\\;"):
+        return None
+    try:
         argv = shlex.split(command)
-        if argv and argv[0].startswith("/") and ";" not in argv:
+        if argv and argv[0].startswith("/"):
             executable = ROOT / argv[0].lstrip("/")
-            if executable.resolve() != HERE / "greeter-start" and os.access(executable, os.X_OK):
-                return [str(executable), *argv[1:]]
+            if (executable.resolve() != HERE / "greeter-start" and executable.is_file()
+                    and os.access(executable, os.X_OK)):
+                return (str(executable), *argv[1:]), path
     except (OSError, RuntimeError, ValueError):
         pass
+    return None
+
+
+def effective_command(unit_name, stock):
+    unit = VENDOR_UNITS / unit_name
+    try:
+        vendor = exec_starts((unit,))
+        drop_ins = {}
+        for base in DROP_IN_DIRS:
+            try:
+                for path in (base / f"{unit_name}.d").iterdir():
+                    if path.name.endswith(".conf") and path.name != "80-plasma-handoff.conf":
+                        drop_ins[path.name] = path
+            except FileNotFoundError:
+                continue
+        # Keep resets from drop-ins even when the vendor command is unparseable.
+        commands = exec_starts((drop_ins[name] for name in sorted(drop_ins)), vendor)
+        if effective := literal_command(commands):
+            argv, source = effective
+            vendor_program = (literal_command(vendor) or (stock, unit))[0][0]
+            override = Path(argv[0]).resolve() != Path(vendor_program).resolve()
+            return argv, source, override
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return stock, None, False
+
+
+def theme_notice(role, fallback, components):
+    command, source, override = fallback
+    component = ROLES[role][2]
+    if override and component not in components:
+        return (f"greeter-start[{role}]: {source} overrides the program and the build has "
+                f"no local {component} patches; running {command[0]}")
     return None
 
 
@@ -79,23 +127,38 @@ def backdrop():
 
 
 def main(args):
-    if not args or args[0] not in ("kwin", "wallpaper", "--check", "--published"):
-        print("usage: greeter-start kwin|wallpaper [ARGS...]", file=sys.stderr)
+    if not args or args[0] not in (*ROLES, "--check", "--published", "--enable-check"):
+        print("usage: greeter-start kwin|wallpaper|greeter [ARGS...]", file=sys.stderr)
         return 2
     role, *arguments = args
-    kwin_command = None
+    if role in ROLES:
+        unit, stock, _, copies = ROLES[role]
+        fallback = effective_command(unit, stock)
+        command, source, _ = fallback
     try:
-        if role == "kwin":
-            kwin_command = vendor_command(KWIN_UNIT)
-            if kwin_command is None:
-                raise Rejected(f"could not parse {KWIN_UNIT} ExecStart (using built-in KWin command)")
-        if role != "--published":
+        if role in ROLES and source is None:
+            builtin = "KWin command" if role == "kwin" else "stock command"
+            raise Rejected(f"could not parse {unit} ExecStart (using built-in {builtin})")
+        if role not in ("--published", "--enable-check"):
             require_enabled()
         build = published_build()
-        if role == "--published":
+        components = local_patch_components(build)
+        if role in ("--published", "--enable-check"):
+            if role == "--enable-check":
+                for name, (unit, stock, _, _) in ROLES.items():
+                    if notice := theme_notice(name, effective_command(unit, stock), components):
+                        print(notice)
             return 0
         env = dict(os.environ, LD_LIBRARY_PATH=str(build))
-        copies = {"kwin": COPIES[:2], "wallpaper": COPIES[2:], "--check": COPIES}[role]
+        if role == "--check":
+            copies = (*COPIES, GREETER_COPY) if "plasma-login-manager" in components else COPIES
+        else:
+            if notice := theme_notice(role, fallback, components):
+                log(notice)
+                os.execv(command[0], [*command, *arguments])
+            copy = build / copies[0]
+            if not copy.is_file() or not os.access(copy, os.X_OK):
+                raise Rejected(f"missing or unusable greeter copy: {copies[0]}")
         checked_linkage(build, copies, env)
         require_enabled()
         if role == "--check":
@@ -110,18 +173,13 @@ def main(args):
                 env["KWIN_LOGIN_VM_WALLPAPER"] = image
         require_enabled()
         log(f"greeter-start[{role}]: patched: {program}")
-        vendor_args = kwin_command[1:] if kwin_command else ()
-        os.execve(program, [str(program), *vendor_args, *arguments], env)
+        os.execve(program, [str(program), *command[1:], *arguments], env)
     except (OSError, Rejected, ValueError, subprocess.SubprocessError) as error:
         if role.startswith("--"):
             print(error, file=sys.stderr)
             return 1
-        log(f"greeter-start[{role}]: stock: {error}")
-
-    if role == "kwin":
-        command = kwin_command or KWIN_FALLBACK
-    else:
-        command = vendor_command("plasma-wallpaper.service") or [str(ROOT / "usr/bin/plasma-login-wallpaper")]
+        origin = f" from {source}" if source else ""
+        log(f"greeter-start[{role}]: stock: {error}; running {command[0]}{origin}")
     os.execv(command[0], [*command, *arguments])
 
 

@@ -6,7 +6,7 @@ tool=$repo/bin/plasma-handoff
 guard=$repo/bin/guard
 helper=$repo/lib/publish.py
 export PLASMA_HANDOFF_MODE=system PH_TEST=1 PH_ROOT_UID=$(id -u) PH_NO_NICE=1
-unset PH_HOOKS PLASMA_HANDOFF_DATA
+unset PH_HOOKS PLASMA_HANDOFF_DATA PLASMA_HANDOFF_GREETER_PATCH_DIR
 
 setup() {
     W=$T/$1
@@ -537,12 +537,17 @@ expect_not_contains "$(cat "$W/git.log")" "$W/offline mirrors"
 t greeter-shares-kwin-mirror
 fake_pkg "$W/local" plasma-login-manager 6.8.3-1
 mkdir "$W/offline mirrors/plasma-login-manager.git"
+printf 'mytheme\n' >"$W/mytheme.patch"
+root_ph greeter add-patch kwin "$W/mytheme.patch" >/dev/null
 : >"$W/git.log"
 out=$(PLASMA_HANDOFF_SEED_DIR="$W/offline mirrors" ph build)
 expect_eq "$?" 10
 expect_eq "$(grep -Fc "clone -q --shared --no-checkout $W/cache/git/kwin.git " "$W/git.log")" 2
 expect_contains "$(cat "$W/git.log")" "clone -q --mirror $W/offline mirrors/plasma-login-manager.git "
 expect_contains "$(cat "$W/git.log")" "$W/cache/greeter/runs/"
+expected_patch_order=$(cat "$repo/patches/greeter/kwin/series" "$W/sysconfig/patches/greeter/kwin/series")
+applied=$(sed -n 's|^patch kwin [0-9]* .*/\([^/]*\) sha256 .*|\1|p' "$W/cache/greeter/runs/"*/INPUTS | tail -n "$(wc -l <<<"$expected_patch_order")")
+expect_eq "$applied" "$expected_patch_order"
 
 t greeter-rejections
 unset PH_HOOKS PLASMA_HANDOFF_DATA
@@ -563,6 +568,7 @@ setup_flavours() {
     setup "$1"
     fake_pkg "$W/local" plasma-login-manager 6.8.3-1
     fake_pkg "$W/local" kdecoration 6.8.3-1
+    fake_pkg "$W/local" kconfig 6.99.0-1
     export PH_HOOKS=$W/hooks FAKE_DIR=$W FAKE_PLASMASHELL=/usr/bin/true
     export FAKE_LIB=$(readlink -f /usr/lib/libz.so.1)
     export PH_NO_NICE=1 PLASMA_HANDOFF_DATA=$W/data
@@ -584,6 +590,9 @@ if [[ ${2##*/} == kwin ]]; then
     printf 'fixture libkwin\n' >"$2/bin/libkwin.so.6"
 else
     cp "$FAKE_WORLD/bin/wallpaper-smoke" "$2/bin/plasma-login-wallpaper"
+    if [[ " $* " == *' plasma-login-greeter '* ]]; then
+        cp /usr/bin/true "$2/bin/plasma-login-greeter"
+    fi
 fi
 EOF
     cat >"$W/bin/ldd" <<'EOF'
@@ -597,6 +606,8 @@ if [[ $copy == */kwin_wayland ]]; then
     printf '123: binding file %s [0] to /usr/lib/ignore.so [0]: normal symbol \140QtPrivate\047\n' "$copy" >>"$LD_DEBUG_OUTPUT.fixture"
 elif [[ $copy == */plasma-login-wallpaper ]]; then
     printf '123: binding file %s [0] to /usr/lib/libkdecoration.so.3 [0]: normal symbol \140KDecorationPrivate\047\n' "$copy" >"$LD_DEBUG_OUTPUT.fixture"
+elif [[ $copy == */plasma-login-greeter ]]; then
+    printf '123: binding file %s [0] to /usr/lib/libKF6ConfigCore.so.6 [0]: normal symbol \140KConfigPrivate\047\n' "$copy" >"$LD_DEBUG_OUTPUT.fixture"
 fi
 EOF
     cat >"$W/bin/pacman" <<'EOF'
@@ -604,8 +615,9 @@ EOF
 case $1 in
     -Qo) exit 0 ;;
     -Qqo)
-        [[ $# == 3 && " $* " == *' /usr/lib/libQt6Core.so.6 '* && " $* " == *' /usr/lib/libkdecoration.so.3 '* ]] || exit 1
+        [[ " $* " == *' /usr/lib/libQt6Core.so.6 '* && " $* " == *' /usr/lib/libkdecoration.so.3 '* ]] || exit 1
         printf '%s\n' qt6-base kdecoration
+        if [[ " $* " == *' /usr/lib/libKF6ConfigCore.so.6 '* ]]; then printf '%s\n' kconfig; fi
         ;;
     *) exit 1 ;;
 esac
@@ -656,6 +668,9 @@ expect_contains "$greeter_first" greeter/
 expect_eq "$(cat "$greeter/PACKAGES")" $'kdecoration-6.8.3-1\nkwin-6.8.3-1\nplasma-login-manager-6.8.3-1\nqt6-base-6.8.3-1\nqt6-wayland-6.8.3-1'
 expect_contains "$(cat "$greeter/MANIFEST")" '0755 kwin_wayland'
 expect_contains "$(cat "$greeter/MANIFEST")" '0755 plasma-login-wallpaper'
+expect_contains "$(cat "$greeter/MANIFEST")" '0644 LOCAL_PATCHES'
+expect_eq "$(cat "$greeter/LOCAL_PATCHES")" ''
+[[ ! -e $greeter/plasma-login-greeter ]] && ok || bad 'published an unsolicited greeter binary'
 expect_contains "$(cat "$greeter/TESTS")" 'gating kwin pass'
 expect_contains "$(cat "$greeter/TESTS")" 'gating wallpaper pass'
 expect_eq "$(cat "$W/ldd.log")" $'kwin_wayland\nlibkwin.so.6\nplasma-login-wallpaper'
@@ -726,8 +741,96 @@ expect_not_contains "$(current greeter-)" "$greeter_first"
 expect_eq "$(previous greeter-)" "$greeter_first"
 expect_contains "$(cat "$W/lib/status")" 'last failure: build failed: tests failed: private-colour'
 
+t local-greeter-patch-commands
+setup_flavours local-patches
+export PLASMA_HANDOFF_GREETER_PATCH_DIR="$W/sysconfig/redirected tree/greeter"
+local_component=$PLASMA_HANDOFF_GREETER_PATCH_DIR/plasma-login-manager
+theme=$W/mytheme.patch
+mkdir -p "$local_component"
+printf 'fixture mytheme\n' >"$theme"
+chmod 0600 "$theme"
+out=$(ph greeter add-patch plasma-login-manager "$theme")
+expect_eq "$?" 1
+expect_contains "$out" 'requires root'
+out=$(root_ph greeter add-patch plasma-login-manager "$theme")
+expect_eq "$?" 0
+expect_contains "$out" 'The next plasma-handoff build applies it.'
+expect_eq "$(cat "$local_component/series")" mytheme.patch
+expect_eq "$(cat "$local_component/mytheme.patch")" 'fixture mytheme'
+expect_eq "$(stat -c '%u:%g %a' "$local_component/mytheme.patch")" "${PH_ROOT_UID}:$(id -g) 644"
+expect_contains "$(ph status)" 'local greeter patch: plasma-login-manager/mytheme.patch'
+out=$(root_ph greeter add-patch plasma-login-manager "$theme")
+expect_eq "$?" 1
+expect_contains "$out" 'already exists'
+cp -- "$theme" "$W/#mytheme.patch"
+out=$(root_ph greeter add-patch plasma-login-manager "$W/#mytheme.patch")
+expect_eq "$?" 2
+expect_contains "$out" 'invalid greeter patch name'
+out=$(root_ph greeter remove-patch plasma-login-manager ../mytheme.patch)
+expect_eq "$?" 2
+expect_contains "$out" 'invalid greeter patch name'
+
+t local-greeter-patch-validation
+for unsafe in "$W/sysconfig" "${PLASMA_HANDOFF_GREETER_PATCH_DIR%/*}" "$PLASMA_HANDOFF_GREETER_PATCH_DIR" "$local_component" "$local_component/series" "$local_component/mytheme.patch"; do
+    chmod g+w "$unsafe"
+    out=$(INVOCATION_ID=unsafe ph build)
+    expect_eq "$?" 10
+    expect_contains "$out" "unsafe local greeter patch"
+    expect_contains "$out" "$unsafe"
+    chmod g-w "$unsafe"
+done
+out=$(FAKE_WRONG_OWNER_PATH="$local_component/mytheme.patch" INVOCATION_ID=owner ph build)
+expect_eq "$?" 10
+expect_contains "$out" "unsafe local greeter patch file"
+printf '../mytheme.patch\n' >>"$local_component/series"
+out=$(INVOCATION_ID=bad-local-series ph build)
+expect_eq "$?" 10
+expect_contains "$out" "invalid file name '../mytheme.patch'"
+sed -i '$d' "$local_component/series"
+
+t local-greeter-patch-build-and-fingerprint
+out=$(INVOCATION_ID=local ph build)
+expect_eq "$?" 0
+expect_contains "$out" 'build: staged'
+out=$(INVOCATION_ID=local root_ph publish)
+expect_eq "$?" 0
+local_first=$(current greeter-)
+greeter=$W/lib/$local_first
+expect_eq "$(cat "$greeter/LOCAL_PATCHES")" plasma-login-manager
+expect_contains "$(cat "$greeter/MANIFEST")" '0755 plasma-login-greeter'
+expect_contains "$(cat "$greeter/PACKAGES")" 'kconfig-6.99.0-1'
+expect_contains "$(cat "$greeter/TESTS")" 'gating ldd-plasma-login-greeter pass'
+expect_contains "$(cat "$W/cmake.log")" '--target plasma-login-wallpaper plasma-login-greeter'
+out=$(INVOCATION_ID=unchanged-local ph build)
+expect_eq "$?" 0
+expect_contains "$out" "up to date: ${local_first##*/}"
+echo 'changed mytheme' >>"$local_component/mytheme.patch"
+out=$(INVOCATION_ID=updated-local ph build)
+expect_eq "$?" 0
+expect_eq "$(grep -c 'build: staged' <<<"$out")" 1
+out=$(INVOCATION_ID=updated-local root_ph publish)
+expect_eq "$?" 0
+expect_eq "$(previous greeter-)" "$local_first"
+expect_not_contains "$(current greeter-)" "$local_first"
+expect_not_contains "$(cat "$W/lib/$(current greeter-)/KEY")" "$(cat "$greeter/KEY")"
+
+t local-greeter-remove
+printf '# mytheme fixture\n  mytheme.patch  \n' >"$local_component/series"
+out=$(root_ph greeter remove-patch plasma-login-manager mytheme.patch)
+expect_eq "$?" 0
+expect_contains "$out" 'The next plasma-handoff build omits it.'
+expect_eq "$(cat "$local_component/series")" '# mytheme fixture'
+[[ ! -e $local_component/mytheme.patch ]] && ok || bad 'removed patch still exists'
+expect_contains "$(ph status)" 'local greeter patches: none'
+out=$(INVOCATION_ID=removed-local ph build)
+expect_eq "$?" 0
+out=$(INVOCATION_ID=removed-local root_ph publish)
+expect_eq "$?" 0
+expect_eq "$(cat "$W/lib/$(current greeter-)/LOCAL_PATCHES")" ''
+[[ ! -e $W/lib/$(current greeter-)/plasma-login-greeter ]] && ok || bad 'greeter executable remained in new bundle'
+
 t interrupted-greeter-publishes-completed-session
-unset PH_HOOKS PLASMA_HANDOFF_DATA
+unset PH_HOOKS PLASMA_HANDOFF_DATA PLASMA_HANDOFF_GREETER_PATCH_DIR
 setup interrupted
 new_stage ready-session
 manifest

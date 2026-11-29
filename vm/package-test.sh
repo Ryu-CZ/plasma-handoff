@@ -44,8 +44,9 @@ greeter_outputs=/var/lib/plasmalogin/.config/kwinoutputconfig.json
 greeter_files=(
     /usr/lib/systemd/system/plasma-handoff-logout-holder.service
     /usr/lib/systemd/system/plasmalogin.service.d/50-plasma-handoff.conf
-    "$user_units/plasma-login-kwin_wayland.service.d/50-plasma-handoff.conf"
-    "$user_units/plasma-wallpaper.service.d/50-plasma-handoff.conf"
+    "$user_units/plasma-login-kwin_wayland.service.d/80-plasma-handoff.conf"
+    "$user_units/plasma-wallpaper.service.d/80-plasma-handoff.conf"
+    "$user_units/plasma-login.service.d/80-plasma-handoff.conf"
     /etc/xdg/plasma-workspace/shutdown/plasma-handoff-logout-holder
     /usr/share/polkit-1/rules.d/60-plasma-handoff.rules
 )
@@ -279,6 +280,8 @@ test_greeter_build() {
     greeter=$(readlink -e "$state/greeter-current") || fail 'greeter-current is missing after build' || return 1
     [[ -L $state/greeter-current && ${greeter%/*} == "$state/greeter" && -x $greeter/kwin_wayland && -f $greeter/libkwin.so.6 &&
         -x $greeter/plasma-login-wallpaper && -s $greeter/PACKAGES ]] || fail 'greeter build is incomplete' || return 1
+    [[ -f $greeter/LOCAL_PATCHES && ! -s $greeter/LOCAL_PATCHES && ! -e $greeter/plasma-login-greeter ]] ||
+        fail 'unexpected local patches or greeter executable in the clean guest' || return 1
     bad=$(find "$state/greeter-current" "$state/greeter" -maxdepth 0 \
         \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit) || return 1
     [[ -n $bad ]] || bad=$(find "$greeter" \( ! -user root -o ! -group root -o -perm /022 \) -print -quit) || return 1

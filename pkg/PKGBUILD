@@ -61,8 +61,11 @@ package() {
     install -Dm644 -t "$pkgdir/usr/lib/systemd/system/plasmalogin.service.d" units/system/plasmalogin.service.d/50-plasma-handoff.conf
     install -Dm644 -t "$user_units" units/user-system/plasma-handoff-health.service
     local unit
-    for unit in plasma-kwin_wayland.service plasma-plasmashell.service plasma-login-kwin_wayland.service plasma-wallpaper.service; do
+    for unit in plasma-kwin_wayland.service plasma-plasmashell.service; do
         install -Dm644 -t "$user_units/$unit.d" "units/user-system/$unit.d/50-plasma-handoff.conf"
+    done
+    for unit in plasma-login-kwin_wayland.service plasma-wallpaper.service plasma-login.service; do
+        install -Dm644 -t "$user_units/$unit.d" "units/user-system/$unit.d/80-plasma-handoff.conf"
     done
     install -d "$user_units/plasma-workspace.target.wants"
     ln -s ../plasma-handoff-health.service "$user_units/plasma-workspace.target.wants/"

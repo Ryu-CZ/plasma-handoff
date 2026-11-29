@@ -10,6 +10,8 @@
 #                                     record loaded packages for the next build
 #   plasma-handoff greeter [enable|disable|status]
 #                                    manage the packaged logout handoff as root
+#   plasma-handoff greeter add-patch <component> <file>
+#   plasma-handoff greeter remove-patch <component> <name>
 #   plasma-handoff splash on|off|status
 #                                    manage the startup splash for this user
 #   plasma-handoff observe           record packages the running session loads
@@ -364,33 +366,44 @@ gate_names() {
 }
 
 # Validate a series and print its entries in apply order.
+trim_series_line() {
+    local line=$1
+    line=${line#"${line%%[![:space:]]*}"}
+    printf '%s\n' "${line%"${line##*[![:space:]]}"}"
+}
+
+valid_patch_name() {
+    [[ -n $1 && $1 != \#* && $1 != */* && $1 != . && $1 != .. && $1 != series &&
+        $1 != *$'\n'* && $1 != *$'\r'* ]]
+}
+
 patch_series() (
-    local comp=$1 dir=$data_dir/$patch_tree/$1 file patch
+    local dir=$1 series=${2:-$1/series} file patch
     local -A listed=()
-    if [[ ! -f $dir/series || ! -r $dir/series ]]; then
-        echo "cannot read patch series $patch_tree/$comp/series" >&2
+    if [[ ! -r $series || ( $# == 1 && ! -f $series ) ]]; then
+        echo "cannot read patch series ${dir#"$data_dir"/}/series" >&2
         return 1
     fi
     while IFS= read -r file || [[ -n $file ]]; do
         file=${file#"${file%%[![:space:]]*}"}
         file=${file%"${file##*[![:space:]]}"}
         [[ -z $file || $file == \#* ]] && continue
-        if [[ $file == */* || $file == . || $file == .. || $file == series ]]; then
-            echo "invalid file name '$file' in $patch_tree/$comp/series" >&2
+        if ! valid_patch_name "$file"; then
+            echo "invalid file name '$file' in ${dir#"$data_dir"/}/series" >&2
             return 1
         fi
         if [[ ! -f $dir/$file || ! -r $dir/$file ]]; then
-            echo "patch $comp/$file listed in $patch_tree/$comp/series is missing or unreadable" >&2
+            echo "patch ${dir##*/}/$file listed in ${dir#"$data_dir"/}/series is missing or unreadable" >&2
             return 1
         fi
         listed["$file"]=1
         printf '%s\n' "$file"
-    done <"$dir/series"
+    done <"$series"
     shopt -s dotglob
     for patch in "$dir"/*.patch; do
         [[ -f $patch ]] || continue
         if [[ -z ${listed[${patch##*/}]:-} ]]; then
-            echo "patch $comp/${patch##*/} is not listed in $patch_tree/$comp/series" >&2
+            echo "patch ${dir##*/}/${patch##*/} is not listed in ${dir#"$data_dir"/}/series" >&2
             return 1
         fi
     done
@@ -401,7 +414,7 @@ patch_manifest() (
     local comp files file
     local -a paths=()
     for comp in "${COMPONENTS[@]}"; do
-        files=$(patch_series "$comp") || return 1
+        files=$(patch_series "$data_dir/$patch_tree/$comp") || return 1
         paths+=("$comp/series")
         [[ -n $files ]] || continue
         while IFS= read -r file; do
@@ -414,13 +427,17 @@ patch_manifest() (
 )
 
 config_hash() {
-    local patch_hash
+    local patch_hash local_hash
     patch_hash=$(patch_manifest | hash) || return 1
+    if [[ $flavour == greeter ]]; then
+        local_hash=$(local_patch_manifest | hash) || return 1
+    fi
     {
         cd -- "$data_dir" || return 1
         if [[ $flavour == greeter ]]; then
             sha256sum -- config/greeter.conf tests/greeter-smoke.sh "$greeter_tools" || return 1
             printf '%s\n' "${COMPONENT_UPSTREAM[kwin]}" "$QUIET_LOAD" "$QUIET_WAIT"
+            printf '%s\n' "$local_hash"
         else
             sha256sum -- config/stack.conf config/tests.conf config/session.env tests/lock-integration.sh || return 1
         fi
@@ -503,8 +520,27 @@ fail() {
 
 # Our own mirror per component, cloned from an optional seed or upstream.
 # The upstream tag is fetched only when missing.
+apply_patch_series() {
+    local dir=$1 files=$2 label=$3 file entry p
+    [[ -n $files ]] || return 0
+    while IFS= read -r file; do
+        i=$((i + 1))
+        entry=$label/$file
+        p=$run/patches/$comp-$(printf '%02d' "$i").patch
+        cp -- "$dir/$file" "$p" >>"$run/logs/patch-$comp.log" 2>&1 ||
+            fail "cannot copy patch $entry"
+        if ! git -C "$src" apply --check "$p" >>"$run/logs/patch-$comp.log" 2>&1; then
+            local first
+            first=$(grep -m1 -oE 'patch failed: [^:]+' "$run/logs/patch-$comp.log" | cut -d' ' -f3 || true)
+            fail "rebase needed: $comp $tag, patch $entry does not apply${first:+ (first failing file: $first)}" rebase
+        fi
+        git -C "$src" apply "$p"
+        echo "patch $comp $i $entry sha256 $(sha256sum <"$p" | cut -c1-64)" >>"$run/INPUTS"
+    done <<<"$files"
+}
+
 step_sources() {
-    local run=$1 comp pkg ver mirror src entry files file i p tag upstream origin seed patch_hash
+    local run=$1 comp pkg ver mirror src files i tag upstream origin seed patch_hash dir
     mkdir -p "$mirror_dir" "$run/src" "$run/patches"
     patch_hash=$(patch_manifest | hash) || fail "cannot read patch data; see $run/logs/step-sources.log"
     printf 'data %s\ndata sha256 %s\n' "$data_dir" "$patch_hash" >>"$run/INPUTS"
@@ -537,23 +573,15 @@ step_sources() {
         idle_command git clone -q --shared --no-checkout "$mirror" "$src"
         git -C "$src" -c advice.detachedHead=false checkout -q "$tag"
         echo "component $comp package $pkg-$(pkg_version "$pkg") tag $tag commit $(git -C "$src" rev-parse HEAD)" >>"$run/INPUTS"
-        files=$(patch_series "$comp") || fail "cannot read $comp patch data; see $run/logs/step-sources.log"
-        [[ -n $files ]] || continue
+        dir=$data_dir/$patch_tree/$comp
+        files=$(patch_series "$dir") || fail "cannot read $comp patch data; see $run/logs/step-sources.log"
         i=0
-        while IFS= read -r file; do
-            i=$((i + 1))
-            entry=$comp/$file
-            p=$run/patches/$comp-$(printf '%02d' "$i").patch
-            cp -- "$data_dir/$patch_tree/$entry" "$p" >>"$run/logs/patch-$comp.log" 2>&1 ||
-                fail "cannot copy patch $entry"
-            if ! git -C "$src" apply --check "$p" >>"$run/logs/patch-$comp.log" 2>&1; then
-                local first
-                first=$(grep -m1 -oE 'patch failed: [^:]+' "$run/logs/patch-$comp.log" | cut -d' ' -f3 || true)
-                fail "rebase needed: $comp $tag, patch $patch_tree/$entry does not apply${first:+ (first failing file: $first)}" rebase
-            fi
-            git -C "$src" apply "$p"
-            echo "patch $comp $i $entry sha256 $(sha256sum <"$p" | cut -c1-64)" >>"$run/INPUTS"
-        done <<<"$files"
+        apply_patch_series "$dir" "$files" "$patch_tree/$comp"
+        if [[ $flavour == greeter ]]; then
+            files=$(patch_series_if_present "$local_patch_snapshot" "$comp") ||
+                fail "cannot read local $comp patch data; see $run/logs/step-sources.log"
+            apply_patch_series "$local_patch_snapshot/$comp" "$files" "$local_patch_tree/$comp"
+        fi
     done
 }
 
@@ -1046,13 +1074,21 @@ run_pipeline() {
             return 1
         fi
     done
-    # An update during the run makes the result stale (D: re-check).
-    local diff
-    if ! diff=$(stamp_diff "$build_output/$run_id.tmp") || [[ $(desired_key) != "$run_key" ]]; then
+    # Recheck the inputs on disk before exposing a completed build.
+    local diff stale_reason=
+    if ! diff=$(stamp_diff "$build_output/$run_id.tmp"); then
+        stale_reason="packages changed during the build ($diff)"
+    elif [[ $flavour == greeter &&
+        $(local_patch_snapshot= config_hash) != "$(cat "$build_output/$run_id.tmp/CONFIG")" ]]; then
+        stale_reason="greeter build inputs changed during the build"
+    elif [[ $(desired_key) != "$run_key" ]]; then
+        stale_reason="packages changed during the build ($diff)"
+    fi
+    if [[ -n $stale_reason ]]; then
         make_writable_and_remove "$build_output/$run_id.tmp"
-        say "maint: packages changed during the build ($diff); result discarded, will retry"
+        say "maint: $stale_reason; result discarded, will retry"
         if [[ $handoff_mode == system ]]; then
-            system_build_failure "packages changed during the build ($diff); result discarded"
+            system_build_failure "$stale_reason; result discarded"
         fi
         return 2
     fi
@@ -1182,6 +1218,7 @@ greeter_load_problems() {
 
 cmd_maint() {
     local force=0 dry=0 cur diff stamp_ok=1
+    local local_patch_snapshot= snapshot_error
     while (($#)); do
         case $1 in
         --force) force=1 ;;
@@ -1199,6 +1236,14 @@ cmd_maint() {
     exec 9>"$state/maint.lock"
     flock -n 9 || { echo "another maint run is active"; return 0; }
     wait_pacman_idle || { say "maint: package manager busy; will retry later"; return 0; }
+    if [[ $flavour == greeter ]]; then
+        local_patch_snapshot=$work/local-patches
+        if ! snapshot_error=$(snapshot_local_patches "$local_patch_snapshot" 2>&1); then
+            printf '%s\n' "$snapshot_error" >&2
+            system_build_failure "local greeter patches: $snapshot_error"
+            return 1
+        fi
+    fi
 
     if [[ $handoff_mode == user ]]; then
         greeter_check
@@ -1624,6 +1669,7 @@ system_greeter_status() (
     if [[ -e $config/disabled || -L $config/disabled ]]; then
         echo "greeter kill switch: $config/disabled present"
     fi
+    show_local_patches
 )
 
 check_legacy_holder() {
@@ -1652,13 +1698,17 @@ greeter_recovery() {
 }
 
 cmd_system_greeter() {
-    (($# <= 1)) || { echo 'usage: plasma-handoff greeter enable|disable|status' >&2; return 2; }
-    require_root greeter
     case ${1:-status} in
-        status) system_greeter_status ;;
+        add-patch|remove-patch)
+            (($# == 3)) || { greeter_usage; return 2; }
+            require_root "greeter $1"
+            edit_local_patches "$@" ;;
+        status) (($# <= 1)) || { greeter_usage; return 2; }; system_greeter_status ;;
         enable)
+            (($# == 1)) || { greeter_usage; return 2; }
+            require_root 'greeter enable'
             check_legacy_holder || return 1
-            "$holder_tools/greeter-start" --published || return 1
+            "$holder_tools/greeter-start" --enable-check || return 1
             mkdir -p -- "$config"
             local marker
             marker=$(mktemp -- "$config/.greeter-enabled.XXXXXX")
@@ -1668,6 +1718,8 @@ cmd_system_greeter() {
             greeter_recovery
             ;;
         disable)
+            (($# == 1)) || { greeter_usage; return 2; }
+            require_root 'greeter disable'
             local rc=0
             rm -f -- "$config/greeter-enabled"
             if [[ -d $stock_prefix/run/systemd/system || ${PH_TEST:-0} == 1 ]]; then
@@ -1678,7 +1730,7 @@ cmd_system_greeter() {
             greeter_recovery
             return "$rc"
             ;;
-        *) echo 'usage: plasma-handoff greeter enable|disable|status' >&2; return 2 ;;
+        *) greeter_usage; return 2 ;;
     esac
 }
 
@@ -1761,6 +1813,6 @@ health) shift; cmd_health "$@" ;;
 observe) cmd_observe ;;
 greeter) cmd_greeter ;;
 splash) shift; cmd_splash "$@" ;;
--h | --help | help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+-h | --help | help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' ;;
 *) echo "unknown command $1" >&2; exit 2 ;;
 esac
