@@ -103,6 +103,7 @@ pipewire-session-manager
 plasma-activities
 plasma-activities-stats
 plasma-integration
+plasma-login-manager
 plasma-wayland-protocols
 prison
 python

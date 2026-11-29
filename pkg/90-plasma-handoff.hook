@@ -6,6 +6,7 @@ Type = Package
 Target = kwin
 Target = plasma-workspace
 Target = kscreenlocker
+Target = plasma-login-manager
 Target = qt6-*
 Target = plasma-handoff
 

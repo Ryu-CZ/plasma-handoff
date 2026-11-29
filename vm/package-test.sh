@@ -144,8 +144,12 @@ test_guard_before_build() {
 }
 
 test_build() {
-    local seeds=$cache/seeds dropin=/run/systemd/system/$unit.d build bad component
-    for component in kwin plasma-workspace kscreenlocker; do
+    local seeds=$cache/seeds dropin=/run/systemd/system/$unit.d build bad component greeter
+    local -a components=(kwin plasma-workspace kscreenlocker)
+    if pacman -Q plasma-login-manager >/dev/null 2>&1; then
+        components+=(plasma-login-manager)
+    fi
+    for component in "${components[@]}"; do
         [[ -d $payload/home/.cache/plasma-handoff-maint/git/$component.git ]] ||
             fail "payload is missing $component.git" || return 1
     done
@@ -175,6 +179,16 @@ test_build() {
         grep -Fq "published ${build##*/}" "$logs/status-after-build.log" || fail 'status did not record publication (status-after-build.log)' || return 1
     cp "$build/"{INPUTS,STAMP,TESTS} "$logs/" 2>"$logs/build-metadata.log" || :
     published=$build
+    if [[ ${components[-1]} == plasma-login-manager ]]; then
+        greeter=$(readlink -e "$state/greeter-current") || fail 'greeter-current is missing after build' || return 1
+        [[ -L $state/greeter-current && ${greeter%/*} == "$state/greeter" && -x $greeter/kwin_wayland && -f $greeter/libkwin.so.6 &&
+            -x $greeter/plasma-login-wallpaper && -s $greeter/PACKAGES ]] || fail 'greeter build is incomplete' || return 1
+        bad=$(find "$greeter" \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit) || return 1
+        [[ -z $bad ]] || fail "greeter ownership or permissions are unsafe: $bad" || return 1
+        grep -Fq "published ${greeter##*/}" "$state/greeter-status" || fail 'greeter status did not record publication' || return 1
+        cp "$greeter/PACKAGES" "$logs/greeter-PACKAGES"
+        cp "$greeter/TESTS" "$logs/greeter-TESTS"
+    fi
 }
 
 test_guard_patched() {
@@ -309,6 +323,7 @@ check publish-reject test_publish_reject || :
 check hook test_hook || :
 check rollback test_rollback || :
 [[ ! -d $state/logs ]] || cp -a "$state/logs" "$out/published-logs" || :
+[[ ! -d $state/greeter-logs ]] || cp -a "$state/greeter-logs" "$out/greeter-logs" || :
 check remove test_remove || :
 check guard-after-remove test_guard_after_remove || :
 cp /var/log/pacman.log "$logs/pacman.log" 2>/dev/null || :

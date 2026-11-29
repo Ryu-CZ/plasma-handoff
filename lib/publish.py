@@ -11,11 +11,24 @@ import shutil
 import stat
 import sys
 import tempfile
+from typing import NamedTuple
 
 
 BUILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:-]*")
 LOG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.log")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+class Layout(NamedTuple):
+    builds: str
+    prefix: str
+    inventory: str
+
+
+LAYOUTS = {
+    "session": Layout("builds", "", "STAMP"),
+    "greeter": Layout("greeter", "greeter-", "PACKAGES"),
+}
 
 
 class Rejected(Exception):
@@ -188,10 +201,10 @@ def parse_manifest(raw):
     return entries
 
 
-def check_packages(payload, db, lock, required):
-    stamp = payload / "STAMP"
+def check_packages(payload, db, lock, required, inventory):
+    stamp = payload / inventory
     if stamp.is_symlink() or not stamp.is_file():
-        raise Rejected("missing regular STAMP")
+        raise Rejected(f"missing regular {inventory}")
     packages = set()
     if lock.exists():
         raise Rejected("package update in progress")
@@ -200,14 +213,14 @@ def check_packages(payload, db, lock, required):
             continue
         fields = line.rsplit("-", 2)
         if len(fields) != 3 or any(not BUILD_ID.fullmatch(field) for field in fields):
-            raise Rejected(f"malformed STAMP line {line!r}")
+            raise Rejected(f"malformed {inventory} line {line!r}")
         if not (db / line).is_dir():
             raise Rejected(f"package changed: {line} is not installed")
         if fields[0] in packages:
-            raise Rejected(f"duplicate package in STAMP: {fields[0]}")
+            raise Rejected(f"duplicate package in {inventory}: {fields[0]}")
         packages.add(fields[0])
     if missing := required - packages:
-        raise Rejected(f"STAMP missing required packages: {', '.join(sorted(missing))}")
+        raise Rejected(f"{inventory} missing required packages: {', '.join(sorted(missing))}")
     if lock.exists():
         raise Rejected("package update in progress")
 
@@ -250,9 +263,9 @@ def atomic_write(path, data):
             tmp.unlink(missing_ok=True)
 
 
-def report(opt, root_uid, message, *, failed=False, build=None, work=None):
+def report(opt, root_uid, message, *, prefix="", failed=False, build=None, work=None):
     message = " ".join("".join(c if c.isprintable() else " " for c in message).split())
-    status = opt / "status"
+    status = opt / f"{prefix}status"
     last_failure = "none"
     if failed:
         last_failure = message
@@ -262,9 +275,10 @@ def report(opt, root_uid, message, *, failed=False, build=None, work=None):
                 last_failure = line.removeprefix("last failure: ")
     timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
     result = f"last result: {timestamp} {message}\nlast failure: {last_failure}\n"
-    print(message, file=sys.stderr if failed else sys.stdout)
+    print(f"{prefix.removesuffix('-')}: {message}" if prefix else message,
+          file=sys.stderr if failed else sys.stdout)
     atomic_write(status, result.encode("utf-8", "backslashreplace"))
-    logs = opt / "logs"
+    logs = opt / f"{prefix}logs"
     trusted_directory(logs, root_uid)
     atomic_write(logs / "latest", result.encode("utf-8", "backslashreplace"))
     if build and finished_id(build):
@@ -285,10 +299,11 @@ def report(opt, root_uid, message, *, failed=False, build=None, work=None):
                 print(f"could not save build logs: {error}", file=sys.stderr)
 
 
-def switch_current(opt, tmp, build):
-    current, previous = opt / "current", opt / "previous"
+def switch_current(opt, tmp, build, layout):
+    current = opt / f"{layout.prefix}current"
+    previous = opt / f"{layout.prefix}previous"
     new_current, new_previous = tmp / "current", tmp / "previous"
-    new_current.symlink_to(f"builds/{build}")
+    new_current.symlink_to(f"{layout.builds}/{build}")
     old_previous = None
     if current.is_symlink():
         old_current = os.readlink(current)
@@ -308,16 +323,17 @@ def switch_current(opt, tmp, build):
         raise
 
 
-def prune_builds(opt):
-    protected = {(opt / name).resolve() for name in ("current", "previous")}
-    others = [path for path in (opt / "builds").iterdir()
+def prune_builds(opt, layout):
+    protected = {(opt / f"{layout.prefix}{name}").resolve() for name in ("current", "previous")}
+    others = [path for path in (opt / layout.builds).iterdir()
               if finished_id(path.name) and not path.is_symlink() and path.is_dir() and path not in protected]
     others.sort(key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
     for path in others[3:]:
         shutil.rmtree(path)
 
 
-def publish(opt, work, db, lock, root_uid, required):
+def publish(opt, work, db, lock, root_uid, required, flavour="session"):
+    layout = LAYOUTS[flavour]
     build = None
     try:
         try:
@@ -325,7 +341,7 @@ def publish(opt, work, db, lock, root_uid, required):
                 build = newest_staging(staging)
                 if build is None:
                     return 0
-                builds = opt / "builds"
+                builds = opt / layout.builds
                 trusted_directory(builds, root_uid)
                 final = builds / build
                 if final.is_dir() and not final.is_symlink():
@@ -338,10 +354,10 @@ def publish(opt, work, db, lock, root_uid, required):
                         payload.mkdir(mode=0o755)
                         entries = walk_tree(candidate, expected, payload)
                         (payload / "MANIFEST").write_bytes(manifest_bytes(entries))
-                        check_packages(payload, db, lock, required)
+                        check_packages(payload, db, lock, required, layout.inventory)
                         payload.rename(final)
                         try:
-                            switch_current(opt, tmp, build)
+                            switch_current(opt, tmp, build, layout)
                         except OSError:
                             shutil.rmtree(final)
                             raise
@@ -350,28 +366,28 @@ def publish(opt, work, db, lock, root_uid, required):
                 return 0
             raise
     except (OSError, Rejected, UnicodeError, RecursionError) as error:
-        report(opt, root_uid, f"publish rejected {build or 'staging'}: {error}", failed=True,
+        report(opt, root_uid, f"publish rejected {build or 'staging'}: {error}", prefix=layout.prefix, failed=True,
                build=build, work=work)
         return 1
     # Executed under the publication lock shared with rollback.
-    shutil.rmtree(opt / "held", ignore_errors=True)
-    report(opt, root_uid, f"published {build}", build=build, work=work)
-    prune_builds(opt)
+    shutil.rmtree(opt / f"{layout.prefix}held", ignore_errors=True)
+    report(opt, root_uid, f"published {build}", prefix=layout.prefix, build=build, work=work)
+    prune_builds(opt, layout)
     return 0
 
 
-def build_failed(opt, work, runtime, root_uid):
-    build = None
-    reason = " ".join(os.environ.get(key, "") for key in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
+def invocation_record(runtime, name):
+    invocation = os.environ.get("INVOCATION_ID")
+    if not invocation:
+        return None
     try:
         with directory(runtime) as fd:
-            result = read_regular(fd, "build-failure", 8192).decode(errors="replace").split("\n", 2)
-        if len(result) == 3 and result[0] == os.environ.get("INVOCATION_ID"):
-            _, build, reason = result
+            recorded, _, body = read_regular(fd, name, 8192).decode(errors="replace").partition("\n")
+        if recorded == invocation:
+            return body
     except (OSError, Rejected):
         pass
-    report(opt, root_uid, f"build failed: {reason}", failed=True, build=build, work=work)
-    return 0
+    return None
 
 
 def main(action, *args):
@@ -383,12 +399,24 @@ def main(action, *args):
         return 0
     opt, work, runtime, db, lock = map(Path, args[:5])
     root_uid = int(args[5])
+    flavour = args[6]
+    layout = LAYOUTS[flavour]
     os.umask(0o022)
     if os.geteuid() == 0:
         os.setegid(0)
+    failure = invocation_record(runtime, f"{layout.prefix}build-failure")
+    if failure is not None:
+        build, _, reason = failure.partition("\n")
+        report(opt, root_uid, f"build failed: {reason}", prefix=layout.prefix, failed=True, build=build, work=work)
+        return int(action == "publish")
     if action == "build-failed":
-        return build_failed(opt, work, runtime, root_uid)
-    return publish(opt, work, db, lock, root_uid, set(args[6:]))
+        active = (invocation_record(runtime, "build-flavour") or "session").strip()
+        if active == flavour:
+            reason = " ".join(os.environ.get(key, "") for key in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS"))
+            report(opt, root_uid, f"build failed: {reason}", prefix=layout.prefix, failed=True)
+            return 0
+    # If the service was interrupted, any completed sibling stage can still publish.
+    return publish(opt, work, db, lock, root_uid, set(args[7:]), flavour)
 
 
 if __name__ == "__main__":

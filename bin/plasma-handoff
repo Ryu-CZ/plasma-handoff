@@ -4,7 +4,7 @@
 #   plasma-handoff status            what the next login would start, and why
 #   plasma-handoff maint [--force] [--dry-run]
 #                                     compare, rebuild, test, stage, switch
-#   plasma-handoff rollback          swap current and previous build
+#   plasma-handoff rollback [greeter] swap current and previous build
 #   plasma-handoff reset             clear crash-loop counters
 #   plasma-handoff health [--watch]  check the running session, reset counters,
 #                                     record loaded packages for the next build
@@ -30,9 +30,11 @@ if [[ $self_dir == "$installed_dir" || ${PLASMA_HANDOFF_MODE:-} == system ]]; th
 fi
 default_data=$self_dir
 publisher=$self_dir/publish.py
+greeter_tools=$self_dir/greeter.sh
 if [[ ! -d $default_data/config ]]; then
     default_data=$self_dir/..
     publisher=$default_data/lib/publish.py
+    greeter_tools=$default_data/lib/greeter.sh
 fi
 if [[ $handoff_mode == user || ${PH_TEST:-0} == 1 ]]; then
     default_data=${PLASMA_HANDOFF_DATA:-$default_data}
@@ -80,6 +82,14 @@ if [[ $handoff_mode == system ]]; then
 else
     hold_dir=$state/held
 fi
+mirror_dir=$work/git
+deps_dir=$work/deps
+flavour=session
+build_tree=builds
+pointer_prefix=
+inventory=STAMP
+patch_tree=patches
+pipeline_steps=(sources deps build wallpaper_data tests stage)
 
 declare -A COMPONENT_SEED=()
 # shellcheck source=../config/stack.conf
@@ -91,6 +101,23 @@ if [[ $handoff_mode == system ]]; then
 fi
 
 # ---------------------------------------------------------------- helpers
+
+# Select in a subshell to leave the other flavour's paths and inputs intact.
+select_flavour() {
+    [[ $1 == greeter ]] || return 0
+    flavour=greeter
+    work=$work/greeter
+    state=$work/state
+    staging=$work/staging
+    build_tree=greeter
+    pointer_prefix=greeter-
+    hold_dir=$opt/greeter-held
+    inventory=PACKAGES
+    patch_tree=patches/greeter
+    pipeline_steps=(sources deps greeter_build greeter_bundle greeter_tests greeter_stage)
+    # shellcheck source=../config/greeter.conf
+    source "$config_dir/greeter.conf"
+}
 
 now() { date +%s; }
 
@@ -146,9 +173,10 @@ upstream_version() {
 
 stamp_name() { echo "${1%-*-*}"; }
 
-# Lines of a build's STAMP whose package is not installed at that version.
+# Lines of the build inventory whose package is not installed at that version.
 stamp_diff() {
-    local line name now_v rc=0
+    local file=$1/$inventory line name now_v rc=0
+    [[ -r $file ]] || { echo "missing $inventory"; return 1; }
     while IFS= read -r line || [[ -n $line ]]; do
         [[ -z $line || $line == \#* ]] && continue
         [[ -d $pacman_local/$line ]] && continue
@@ -156,18 +184,18 @@ stamp_diff() {
         now_v=$(pkg_version "$name") || now_v=removed
         echo "$name ${line#"$name"-} -> $now_v"
         rc=1
-    done <"$1/STAMP"
+    done <"$file"
     return $rc
 }
 
 current_build() {
-    [[ -L $opt/current ]] || return 1
-    readlink -f "$opt/current"
+    [[ -L $opt/${pointer_prefix}current ]] || return 1
+    readlink -f "$opt/${pointer_prefix}current"
 }
 
 previous_build() {
-    [[ -L $opt/previous ]] || return 1
-    readlink -f "$opt/previous"
+    [[ -L $opt/${pointer_prefix}previous ]] || return 1
+    readlink -f "$opt/${pointer_prefix}previous"
 }
 
 # Package owning each file, as "file<TAB>package" (one pacman call).
@@ -316,10 +344,10 @@ write_inventory() {
 }
 
 # Names whose installed versions define "the same inputs".
-# Names gated for a build with STAMP file $1 (default: the current build's).
+# Names gated for a build with inventory $1 (default: the current build's).
 gate_names() {
     local stamp=${1:-} cur
-    if [[ -z $stamp ]] && cur=$(current_build); then stamp=$cur/STAMP; fi
+    if [[ -z $stamp ]] && cur=$(current_build); then stamp=$cur/$inventory; fi
     {
         printf '%s\n' "${FIXED_GATE[@]}"
         if [[ -n $stamp && -r $stamp ]]; then
@@ -332,10 +360,10 @@ gate_names() {
 
 # Validate a series and print its entries in apply order.
 patch_series() (
-    local comp=$1 dir=$data_dir/patches/$1 file patch
+    local comp=$1 dir=$data_dir/$patch_tree/$1 file patch
     local -A listed=()
     if [[ ! -f $dir/series || ! -r $dir/series ]]; then
-        echo "cannot read patch series patches/$comp/series" >&2
+        echo "cannot read patch series $patch_tree/$comp/series" >&2
         return 1
     fi
     while IFS= read -r file || [[ -n $file ]]; do
@@ -343,11 +371,11 @@ patch_series() (
         file=${file%"${file##*[![:space:]]}"}
         [[ -z $file || $file == \#* ]] && continue
         if [[ $file == */* || $file == . || $file == .. || $file == series ]]; then
-            echo "invalid file name '$file' in patches/$comp/series" >&2
+            echo "invalid file name '$file' in $patch_tree/$comp/series" >&2
             return 1
         fi
         if [[ ! -f $dir/$file || ! -r $dir/$file ]]; then
-            echo "patch $comp/$file listed in patches/$comp/series is missing or unreadable" >&2
+            echo "patch $comp/$file listed in $patch_tree/$comp/series is missing or unreadable" >&2
             return 1
         fi
         listed["$file"]=1
@@ -357,14 +385,14 @@ patch_series() (
     for patch in "$dir"/*.patch; do
         [[ -f $patch ]] || continue
         if [[ -z ${listed[${patch##*/}]:-} ]]; then
-            echo "patch $comp/${patch##*/} is not listed in patches/$comp/series" >&2
+            echo "patch $comp/${patch##*/} is not listed in $patch_tree/$comp/series" >&2
             return 1
         fi
     done
 )
 
 patch_manifest() (
-    cd -- "$data_dir/patches" || return 1
+    cd -- "$data_dir/$patch_tree" || return 1
     local comp files file
     local -a paths=()
     for comp in "${COMPONENTS[@]}"; do
@@ -385,13 +413,18 @@ config_hash() {
     patch_hash=$(patch_manifest | hash) || return 1
     {
         cd -- "$data_dir" || return 1
-        sha256sum -- config/stack.conf config/tests.conf config/session.env tests/lock-integration.sh || return 1
+        if [[ $flavour == greeter ]]; then
+            sha256sum -- config/greeter.conf tests/greeter-smoke.sh "$greeter_tools" || return 1
+            printf '%s\n' "${COMPONENT_UPSTREAM[kwin]}" "$QUIET_LOAD" "$QUIET_WAIT"
+        else
+            sha256sum -- config/stack.conf config/tests.conf config/session.env tests/lock-integration.sh || return 1
+        fi
         printf '%s\n' "$patch_hash"
     } | hash
 }
 
 # Fingerprint of the configuration, patch series, test runner and installed
-# versions of the gated packages. A build's KEY uses its own STAMP ($1),
+# versions of the gated packages. A build's KEY uses its own inventory ($1),
 # so it still matches once that build is the current one.
 desired_key() {
     local name config_key
@@ -405,11 +438,11 @@ desired_key() {
 }
 
 # After a rollback, $state/held describes the rejected build's inputs (its
-# config hash and STAMP). Prints its id while those are still the inputs maint
+# config hash and inventory). Prints its id while those are the inputs maint
 # would build from; once the config or one of those packages changes, the hold
 # no longer applies.
 held_build() {
-    [[ -r $hold_dir/BUILD && -r $hold_dir/CONFIG && -r $hold_dir/STAMP ]] || return 1
+    [[ -r $hold_dir/BUILD && -r $hold_dir/CONFIG && -r $hold_dir/$inventory ]] || return 1
     [[ $(cat "$hold_dir/CONFIG") == "$(config_hash)" ]] || return 1
     stamp_diff "$hold_dir" >/dev/null || return 1
     cat "$hold_dir/BUILD"
@@ -467,14 +500,14 @@ fail() {
 # The upstream tag is fetched only when missing.
 step_sources() {
     local run=$1 comp pkg ver mirror src entry files file i p tag upstream origin seed patch_hash
-    mkdir -p "$work/git" "$run/src" "$run/patches"
+    mkdir -p "$mirror_dir" "$run/src" "$run/patches"
     patch_hash=$(patch_manifest | hash) || fail "cannot read patch data; see $run/logs/step-sources.log"
     printf 'data %s\ndata sha256 %s\n' "$data_dir" "$patch_hash" >>"$run/INPUTS"
     for comp in "${COMPONENTS[@]}"; do
         pkg=${COMPONENT_PACKAGE[$comp]}
         ver=$(upstream_version "$pkg") || fail "package $pkg not installed"
         tag=v$ver
-        mirror=$work/git/$comp.git
+        mirror=$mirror_dir/$comp.git
         if [[ ! -d $mirror ]]; then
             upstream=${COMPONENT_UPSTREAM[$comp]}
             origin=${COMPONENT_SEED[$comp]:-}
@@ -506,12 +539,12 @@ step_sources() {
             i=$((i + 1))
             entry=$comp/$file
             p=$run/patches/$comp-$(printf '%02d' "$i").patch
-            cp -- "$data_dir/patches/$entry" "$p" >>"$run/logs/patch-$comp.log" 2>&1 ||
+            cp -- "$data_dir/$patch_tree/$entry" "$p" >>"$run/logs/patch-$comp.log" 2>&1 ||
                 fail "cannot copy patch $entry"
             if ! git -C "$src" apply --check "$p" >>"$run/logs/patch-$comp.log" 2>&1; then
                 local first
                 first=$(grep -m1 -oE 'patch failed: [^:]+' "$run/logs/patch-$comp.log" | cut -d' ' -f3 || true)
-                fail "rebase needed: $comp $tag, patch $entry does not apply${first:+ (first failing file: $first)}" rebase
+                fail "rebase needed: $comp $tag, patch $patch_tree/$entry does not apply${first:+ (first failing file: $first)}" rebase
             fi
             git -C "$src" apply "$p"
             echo "patch $comp $i $entry sha256 $(sha256sum <"$p" | cut -c1-64)" >>"$run/INPUTS"
@@ -522,7 +555,7 @@ step_sources() {
 step_deps() {
     local run=$1 d version
     local -a packages=(plasma-wayland-protocols vulkan-headers) missing=()
-    if [[ ! -d $work/deps && -z $DEPS_SEED ]]; then
+    if [[ ! -d $deps_dir && -z $DEPS_SEED ]]; then
         echo 'dependencies: system packages' >>"$run/INPUTS"
         for d in "${packages[@]}"; do
             if version=$(pkg_version "$d") && [[ -n $version ]]; then
@@ -537,10 +570,10 @@ step_deps() {
         fi
         return 0
     fi
-    if [[ ! -d $work/deps ]]; then
-        rm -rf -- "${work:?}/deps.tmp"
-        mkdir -p "$work/deps.tmp"
-        if ! cp -a "$DEPS_SEED/prefix" "$DEPS_SEED/vulkan-headers" "$work/deps.tmp/"; then
+    if [[ ! -d $deps_dir ]]; then
+        rm -rf -- "${deps_dir:?}.tmp"
+        mkdir -p "$deps_dir.tmp"
+        if ! cp -a "$DEPS_SEED/prefix" "$DEPS_SEED/vulkan-headers" "$deps_dir.tmp/"; then
             fail "cannot copy build dependencies from $DEPS_SEED"
             return 1
         fi
@@ -549,13 +582,13 @@ step_deps() {
             if [[ -e $DEPS_SEED/$d/.git ]]; then
                 version=$(git -C "$DEPS_SEED/$d" rev-parse HEAD 2>/dev/null) || version=unknown
             fi
-            printf '%s\n' "$version" >"$work/deps.tmp/$d.commit"
+            printf '%s\n' "$version" >"$deps_dir.tmp/$d.commit"
         done
-        mv -T "$work/deps.tmp" "$work/deps"
+        mv -T "$deps_dir.tmp" "$deps_dir"
     fi
-    echo "dependencies: bundle $work/deps" >>"$run/INPUTS"
+    echo "dependencies: bundle $deps_dir" >>"$run/INPUTS"
     for d in "${packages[@]}"; do
-        echo "dep $d $(cat "$work/deps/$d.commit")" >>"$run/INPUTS"
+        echo "dep $d $(cat "$deps_dir/$d.commit")" >>"$run/INPUTS"
     done
 }
 
@@ -601,8 +634,8 @@ cmake_build() {
     local -a prefix_args=()
     shift 2
     log=$run/logs/build-$comp.log
-    if [[ -d $work/deps ]]; then
-        prefix_args=("-DCMAKE_PREFIX_PATH=$work/deps/prefix")
+    if [[ -d $deps_dir ]]; then
+        prefix_args=("-DCMAKE_PREFIX_PATH=$deps_dir/prefix")
     fi
     {
         printf 'cmake %s' "$comp"
@@ -623,11 +656,16 @@ STOCK_PATHS=(-DCMAKE_INSTALL_PREFIX=/usr -DKDE_INSTALL_LIBEXECDIR=lib)
 # the build directory it came from (F3).
 RELATIVE_RPATH=-DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
 
-step_build() {
-    local run=$1 started vulkan=$stock_prefix/usr/include
-    if [[ -d $work/deps ]]; then
-        vulkan=$work/deps/vulkan-headers/include
+vulkan_include() {
+    if [[ -d $deps_dir ]]; then
+        echo "$deps_dir/vulkan-headers/include"
+    else
+        echo "$stock_prefix/usr/include"
     fi
+}
+
+step_build() {
+    local run=$1 started
     started=$(now)
     setup_ccache "$run"
     cmake_build "$run" kscreenlocker -DCMAKE_INSTALL_PREFIX="$final_prefix" -DBUILD_TESTING=OFF &&
@@ -637,7 +675,7 @@ step_build() {
     cmake_build "$run" plasma-workspace "${STOCK_PATHS[@]}" "$RELATIVE_RPATH" -DBUILD_TESTING=ON &&
         compile "$run" plasma-workspace --target "${TARGETS_plasma_workspace[@]}" ||
         fail "build failed: plasma-workspace (log $run/logs/build-plasma-workspace.log)"
-    cmake_build "$run" kwin "${STOCK_PATHS[@]}" "$RELATIVE_RPATH" -DBUILD_TESTING=ON -DVulkan_INCLUDE_DIR="$vulkan" &&
+    cmake_build "$run" kwin "${STOCK_PATHS[@]}" "$RELATIVE_RPATH" -DBUILD_TESTING=ON -DVulkan_INCLUDE_DIR="$(vulkan_include)" &&
         compile "$run" kwin --target "${TARGETS_kwin[@]}" ||
         fail "build failed: kwin (log $run/logs/build-kwin.log)"
     event "build $run_id: built in $(($(now) - started)) s"
@@ -881,6 +919,11 @@ step_stage() {
             timeout 30 "$tmp/bin/$f" --version >>"$run/logs/stage.log" 2>&1 ||
             fail "staged $f --version failed (log $run/logs/stage.log)"
     done
+    finalize_stage "$run" "$tmp"
+}
+
+finalize_stage() {
+    local run=$1 tmp=$2
     {
         echo "id $run_id"
         echo "tool $(repo_version)"
@@ -888,14 +931,14 @@ step_stage() {
         cat "$run/INPUTS"
     } >"$tmp/INPUTS"
     cp "$run/TESTS" "$tmp/TESTS"
-    desired_key "$tmp/STAMP" >"$tmp/KEY"
+    desired_key "$tmp/$inventory" >"$tmp/KEY"
     config_hash >"$tmp/CONFIG"
     if [[ $handoff_mode == system ]]; then
         system_helper manifest "$tmp" || fail "cannot write staging MANIFEST; see $run/logs/step-stage.log"
     else
         (cd "$tmp" && find . -type f ! -name MANIFEST -print0 | sort -z | xargs -0 sha256sum >MANIFEST)
         chmod -R a-w "$tmp"
-        make_writable_and_remove "$final"
+        make_writable_and_remove "$final_prefix"
     fi
 }
 
@@ -964,14 +1007,17 @@ run_pipeline() {
     kv=$(upstream_version kwin || echo none)
     qv=$(upstream_version qt6-base || echo none)
     stamp=$(date +%Y%m%dT%H%M%S)
-    build_output=$opt/builds
+    build_output=$opt/$build_tree
     if [[ $handoff_mode == system ]]; then
         stamp=$(date +%Y%m%dT%H%M%S%N)
         build_output=$staging
     fi
     run_id=$stamp-plasma$kv-qt$qv-${run_key:0:8}
+    if [[ $flavour == greeter ]]; then
+        run_id=$stamp-kwin$kv-plm$(upstream_version plasma-login-manager)-${run_key:0:8}
+    fi
     run=$work/runs/$run_id
-    final_prefix=$opt/builds/$run_id
+    final_prefix=$opt/$build_tree/$run_id
     fail_reason= fail_kind=failed
     mkdir -p "$run/logs" "$state/logs"
     ln -sfn "$run/logs" "$state/logs/$run_id"
@@ -979,7 +1025,7 @@ run_pipeline() {
     say "maint: building $run_id"
     run_dir=$run
     local rc
-    for step in sources deps build wallpaper_data tests stage; do
+    for step in "${pipeline_steps[@]}"; do
         event "maint: step $step"
         set +e
         (
@@ -1270,6 +1316,11 @@ cmd_status() {
 
 cmd_rollback() {
     local cur prev
+    case $#:${1:-} in
+        0:) ;;
+        1:greeter) [[ $handoff_mode == system ]] && select_flavour greeter || return 2 ;;
+        *) echo 'usage: plasma-handoff rollback [greeter]' >&2; return 2 ;;
+    esac
     if [[ $handoff_mode == system ]]; then
         require_root rollback
         lock_publication
@@ -1281,19 +1332,19 @@ cmd_rollback() {
     prev=$(previous_build) || { echo "no previous build to roll back to" >&2; return 1; }
     cur=$(current_build) || { echo "no current build" >&2; return 1; }
     [[ -d $prev ]] || { echo "previous build $prev is missing" >&2; return 1; }
-    ln -sfn "builds/${prev##*/}" "$opt/.current.new"
-    ln -sfn "builds/${cur##*/}" "$opt/.previous.new"
-    mv -T "$opt/.current.new" "$opt/current"
-    mv -T "$opt/.previous.new" "$opt/previous"
-    rollback_notice "rollback: current ${prev##*/}, previous ${cur##*/} (takes effect at next login)"
+    ln -sfn "$build_tree/${prev##*/}" "$opt/.${pointer_prefix}current.new"
+    ln -sfn "$build_tree/${cur##*/}" "$opt/.${pointer_prefix}previous.new"
+    mv -T "$opt/.${pointer_prefix}current.new" "$opt/${pointer_prefix}current"
+    mv -T "$opt/.${pointer_prefix}previous.new" "$opt/${pointer_prefix}previous"
+    rollback_notice "${pointer_prefix}rollback: current ${prev##*/}, previous ${cur##*/} (takes effect at next login)"
     # Without a hold, the next maint run would rebuild the rejected inputs and
     # switch to them again. Builds from identical inputs need none.
     release_hold
     if [[ -r $cur/CONFIG ]] &&
-        ! { cmp -s "$cur/CONFIG" "$prev/CONFIG" && cmp -s "$cur/STAMP" "$prev/STAMP"; }; then
+        ! { cmp -s "$cur/CONFIG" "$prev/CONFIG" && cmp -s "$cur/$inventory" "$prev/$inventory"; }; then
         mkdir -p "$hold_dir"
-        cp "$cur/STAMP" "$cur/CONFIG" "$hold_dir/"
-        chmod u+w "$hold_dir/STAMP" "$hold_dir/CONFIG"
+        cp "$cur/$inventory" "$cur/CONFIG" "$hold_dir/"
+        chmod u+w "$hold_dir/$inventory" "$hold_dir/CONFIG"
         echo "${cur##*/}" >"$hold_dir/BUILD"
         if held_build >/dev/null; then
             if [[ $handoff_mode == system ]]; then
@@ -1351,10 +1402,22 @@ build_on_battery() {
 system_build_failure() {
     local tmp
     [[ -d $system_runtime ]] || return 0
-    tmp=$(mktemp -- "$system_runtime/.build-failure.XXXXXX") || return 0
-    printf '%s\n%s\n%s\n' "${INVOCATION_ID:-}" "$run_id" "$1" >"$tmp"
-    mv -fT -- "$tmp" "$system_runtime/build-failure"
+    tmp=$(mktemp -- "$system_runtime/.${pointer_prefix}build-failure.XXXXXX") || return 0
+    printf '%s\n%s\n%s\n' "${INVOCATION_ID:-}" "${run_id:-}" "$1" >"$tmp"
+    mv -fT -- "$tmp" "$system_runtime/${pointer_prefix}build-failure"
 }
+
+build_flavour() (
+    set -e
+    select_flavour "$1"
+    if [[ -d $system_runtime ]]; then
+        rm -f -- "$system_runtime/${pointer_prefix}build-failure"
+        printf '%s\n%s\n' "${INVOCATION_ID:-}" "$flavour" >"$system_runtime/build-flavour"
+    fi
+    trap 'rc=$?; if ((rc)) && [[ ! -f $system_runtime/${pointer_prefix}build-failure ]]; then
+        system_build_failure "build command exited $rc (see the service journal)"; fi' EXIT
+    cmd_maint
+)
 
 cmd_build() {
     (($# == 0)) || { echo 'usage: plasma-handoff build' >&2; return 2; }
@@ -1366,26 +1429,51 @@ cmd_build() {
         echo 'plasma-handoff build must run as the plasma-handoff service user' >&2
         return 1
     fi
+    mkdir -p "$work"
+    exec 8>"$work/build.lock"
+    flock -n 8 || { echo 'another system build is active'; return 0; }
     state=$work/state
-    cmd_maint
+    local name rc failed=0
+    for name in session greeter; do
+        if [[ $name == greeter ]] && ! pkg_version plasma-login-manager >/dev/null; then
+            echo 'greeter: plasma-login-manager is not installed; skipping build'
+            continue
+        fi
+        # Keep errexit inside each pipeline and give the other flavour a turn.
+        set +e
+        build_flavour "$name"
+        rc=$?
+        set -e
+        if ((rc)); then failed=1; fi
+    done
+    # The systemd unit still runs its privileged publisher for this exit code.
+    if ((failed)); then return 10; fi
 }
 
 cmd_publish() {
     require_root publish
-    local action=publish root_uid=0
+    local action=publish root_uid=0 name failed=0
+    local -a flavours=(session greeter)
     case $#:${1:-} in
         0:) ;;
+        1:session | 1:greeter) flavours=("$1") ;;
         1:--build-failed)
             [[ ${SERVICE_RESULT:-success} != success ]] || return 0
-            # A successful ExecStart with a failed publish already has a report.
-            [[ ${SERVICE_RESULT:-}:${EXIT_CODE:-}:${EXIT_STATUS:-} != exit-code:exited:0 ]] || return 0
+            # ExecStartPost already processed successful or completed attempts.
+            if [[ ${SERVICE_RESULT:-}:${EXIT_CODE:-}:${EXIT_STATUS:-} == exit-code:exited:@(0|10) ]]; then return 0; fi
             action=build-failed
             ;;
-        *) echo 'usage: plasma-handoff publish' >&2; return 2 ;;
+        *) echo 'usage: plasma-handoff publish [session|greeter]' >&2; return 2 ;;
     esac
     lock_publication
     if [[ ${PH_TEST:-0} == 1 ]]; then root_uid=${PH_ROOT_UID:-0}; fi
-    system_helper "$action" "$opt" "$work" "$system_runtime" "$pacman_local" "$pacman_lock" "$root_uid" "${FIXED_GATE[@]}"
+    for name in "${flavours[@]}"; do
+        (
+            select_flavour "$name" &&
+                system_helper "$action" "$opt" "$work" "$system_runtime" "$pacman_local" "$pacman_lock" "$root_uid" "$name" "${FIXED_GATE[@]}"
+        ) || failed=1
+    done
+    return "$failed"
 }
 
 cmd_toggle() {
@@ -1403,19 +1491,26 @@ cmd_toggle() {
 }
 
 cmd_system_status() {
-    if [[ -r $opt/status ]]; then
-        cat "$opt/status"
-    else
-        echo 'last result: no build result recorded'
-        echo 'last failure: none'
-    fi
+    echo 'session:'
+    system_build_status
     if [[ -e $config/enabled ]]; then echo 'enabled: yes'; else echo 'enabled: no'; fi
-    echo "current:  $( (current_build || echo none) | sed 's|.*/||')"
-    echo "previous: $( (previous_build || echo none) | sed 's|.*/||')"
     local role
     for role in kwin plasmashell; do
         echo "next login, $role: $(guard_says "$role")"
     done
+    echo 'greeter:'
+    (select_flavour greeter; system_build_status)
+}
+
+system_build_status() {
+    if [[ -r $opt/${pointer_prefix}status ]]; then
+        cat "$opt/${pointer_prefix}status"
+    else
+        echo 'last result: no build result recorded'
+        echo 'last failure: none'
+    fi
+    echo "${pointer_prefix}current:  $( (current_build || echo none) | sed 's|.*/||')"
+    echo "${pointer_prefix}previous: $( (previous_build || echo none) | sed 's|.*/||')"
 }
 
 cmd_reset() {
@@ -1513,6 +1608,10 @@ cmd_greeter() {
     echo "greeter check done"
 }
 
+if [[ $handoff_mode == system ]]; then
+    # shellcheck source=../lib/greeter.sh
+    source "$greeter_tools"
+fi
 if [[ ${PH_TEST:-0} == 1 && -n ${PH_HOOKS:-} ]]; then
     # shellcheck disable=SC1090
     source "$PH_HOOKS"
@@ -1531,7 +1630,7 @@ fi
 case ${1:-status} in
 status) cmd_status ;;
 maint) shift; cmd_maint "$@" ;;
-rollback) cmd_rollback ;;
+rollback) shift; cmd_rollback "$@" ;;
 reset) cmd_reset ;;
 health) shift; cmd_health "$@" ;;
 observe) cmd_observe ;;

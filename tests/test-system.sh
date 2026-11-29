@@ -51,7 +51,17 @@ root_ph() { FAKE_UID=0 ph "$@"; }
 run_guard() { PATH=$W/bin:$PATH sh "$guard" "$@" 2>&1; }
 
 new_stage() {
-    candidate=$W/cache/staging/$1
+    local id=$1
+    if [[ ${2:-session} == greeter ]]; then
+        candidate=$W/cache/greeter/staging/$id
+        mkdir -p "$candidate/lib"
+        fake_prog "$candidate/kwin_wayland" "greeter-kwin-$id"
+        fake_prog "$candidate/plasma-login-wallpaper" "greeter-wallpaper-$id"
+        echo 'kwin library fixture' >"$candidate/libkwin.so.6"
+        printf '%s\n' "$W/local/"* | sed 's|.*/||' >"$candidate/PACKAGES"
+        return
+    fi
+    candidate=$W/cache/staging/$id
     mkdir -p "$candidate/lib"
     fake_prog "$candidate/bin/kwin_wayland_wrapper" "patched-kwin-$1"
     fake_prog "$candidate/bin/plasmashell" "patched-shell-$1"
@@ -61,8 +71,8 @@ new_stage() {
 }
 
 manifest() { /usr/bin/python3 -I "$helper" manifest "$candidate"; }
-current() { readlink "$W/lib/current"; }
-previous() { readlink "$W/lib/previous"; }
+current() { readlink "$W/lib/${1:-}current"; }
+previous() { readlink "$W/lib/${1:-}previous"; }
 
 t publish-good
 setup publish
@@ -107,91 +117,35 @@ expect_eq "$(current)" builds/b1
 
 reject() {
     local message=$1 out
-    if out=$(root_ph publish); then
+    if out=$(root_ph publish "$reject_flavour"); then
         bad "publish succeeded: $out"
     else
         expect_contains "$out" "$message"
     fi
-    expect_contains "$(cat "$W/lib/status")" "last failure: publish rejected ${candidate##*/}"
-    expect_eq "$(current)" builds/b1
-    expect_eq "$(previous)" builds/b2
-    [[ ! -e $W/lib/builds/${candidate##*/} ]] && ok || bad 'rejected build was copied'
+    expect_rejection
     mv "$candidate" "$W/cache/rejected-${candidate##*/}"
 }
 
-bad_stage() {
-    t "reject-$1"
-    new_stage "bad-$1"
-    manifest
-    touch -d @2 "$W/cache/staging/b2"
+expect_rejection() {
+    expect_contains "$(cat "$W/lib/${reject_prefix}status")" "last failure: publish rejected ${candidate##*/}"
+    expect_eq "$(current "$reject_prefix")" "$reject_tree/b1"
+    expect_eq "$(previous "$reject_prefix")" "$reject_tree/b2"
+    [[ ! -e $W/lib/$reject_tree/${candidate##*/} ]] && ok || bad 'rejected build was copied'
 }
 
-bad_stage extra
-touch "$candidate/extra"
-reject 'unlisted file'
-bad_stage missing
-rm "$candidate/ENV"
-reject 'missing file'
-bad_stage hash
-echo changed >>"$candidate/ENV"
-reject 'hash mismatch'
-bad_stage mode
-chmod o+w "$candidate/ENV"
-reject 'mode mismatch'
-bad_stage absolute
-ln -s /etc/passwd "$candidate/lib/absolute"
-printf '%s 0777 lib/absolute\n' "$(printf %s /etc/passwd | sha256sum | cut -d' ' -f1)" >>"$candidate/MANIFEST"
-reject 'absolute symlink'
-bad_stage escape
-ln -s ../../outside "$candidate/lib/escape"
-printf '%s 0777 lib/escape\n' "$(printf %s ../../outside | sha256sum | cut -d' ' -f1)" >>"$candidate/MANIFEST"
-reject 'leaves the build'
-bad_stage chained-escape
-ln -s .. "$candidate/lib/pivot"
-ln -s pivot/../outside "$candidate/lib/escape"
-printf '%s 0777 lib/pivot\n' "$(printf %s .. | sha256sum | cut -d' ' -f1)" >>"$candidate/MANIFEST"
-printf '%s 0777 lib/escape\n' "$(printf %s pivot/../outside | sha256sum | cut -d' ' -f1)" >>"$candidate/MANIFEST"
-reject 'leaves the build'
-bad_stage fifo
-mkfifo "$candidate/fifo"
-reject 'special file'
-bad_stage setuid
-chmod u+s "$candidate/bin/plasmashell"
-reject 'setuid or setgid'
-bad_stage setgid
-chmod g+s "$candidate/bin"
-reject 'setuid or setgid'
-bad_stage hardlink
-ln "$candidate/ENV" "$W/cache/outside"
-reject 'hard link to outside'
-bad_stage hardlink-symlink
-ln -s ENV "$candidate/link"
-manifest
-ln -P "$candidate/link" "$W/cache/outside-symlink"
-reject 'hard link to outside'
-bad_stage manifest-symlink
-mv "$candidate/MANIFEST" "$W/cache/external-manifest"
-ln -s ../../external-manifest "$candidate/MANIFEST"
-reject "unsafe 'MANIFEST'"
-bad_stage stale
-printf 'kwin-6.8.2-1\n' >>"$candidate/STAMP"
-manifest
-reject 'kwin-6.8.2-1 is not installed'
-bad_stage incomplete-stamp
-sed -i '/^qt6-base-/d' "$candidate/STAMP"
-manifest
-reject 'STAMP missing required packages: qt6-base'
-bad_stage package-lock
-touch "$PH_PACMAN_LOCK"
-reject 'package update in progress'
-rm "$PH_PACMAN_LOCK"
+bad_stage() {
+    t "$reject_flavour-reject-$1"
+    new_stage "bad-$1" "$reject_flavour"
+    manifest
+    touch -d @2 "${candidate%/*}/b2"
+}
 
 # When the sandbox or account cannot create a special file, simulate its stat
 # mode while exercising the same publisher used by the root command.
 reject_special_metadata() {
     local name=$1 kind=$2 out rc
     touch "$candidate/$name"
-    out=$(/usr/bin/python3 -I - "$helper" "$candidate" "$PH_ROOT_UID" "$name" "$kind" <<'PY' 2>&1
+    out=$(/usr/bin/python3 -I - "$helper" "$candidate" "$PH_ROOT_UID" "$name" "$kind" "$reject_flavour" <<'PY' 2>&1
 import os
 from pathlib import Path
 import runpy
@@ -214,29 +168,100 @@ def fake_fstat(fd):
 
 os.fstat = fake_fstat
 work = candidate.parents[1]
-world = work.parent
-sys.exit(publish(world / "lib", work, world / "local", world / "db.lck", int(sys.argv[3]), set()))
+world = Path(os.environ["FAKE_WORLD"])
+sys.exit(publish(world / "lib", work, world / "local", world / "db.lck", int(sys.argv[3]), set(), sys.argv[6]))
 PY
     )
     rc=$?
     expect_eq "$rc" 1
     expect_contains "$out" "special file '$name'"
-    expect_contains "$(cat "$W/lib/status")" "last failure: publish rejected ${candidate##*/}"
-    expect_eq "$(current)" builds/b1
-    expect_eq "$(previous)" builds/b2
+    expect_rejection
     mv "$candidate" "$W/cache/rejected-${candidate##*/}"
 }
 
-bad_stage socket
-if (cd "$candidate" && /usr/bin/python3 -I -c 'import socket; sock = socket.socket(socket.AF_UNIX); sock.bind("socket")') 2>/dev/null; then
+run_rejection_checks() {
+    local reject_flavour=$1 reject_prefix= reject_tree=builds
+    local reject_inventory=STAMP reject_payload=ENV reject_executable=bin/plasmashell
+    if [[ $reject_flavour == greeter ]]; then
+        reject_prefix=greeter-
+        reject_tree=greeter
+        reject_inventory=PACKAGES
+        reject_payload=kwin_wayland
+        reject_executable=plasma-login-wallpaper
+    fi
+    bad_stage extra
+    touch "$candidate/extra"
+    reject 'unlisted file'
+    bad_stage missing
+    rm "$candidate/$reject_payload"
+    reject 'missing file'
+    bad_stage hash
+    echo changed >>"$candidate/$reject_payload"
+    reject 'hash mismatch'
+    bad_stage mode
+    chmod o+w "$candidate/$reject_payload"
+    reject 'mode mismatch'
+    bad_stage absolute
+    ln -s /etc/passwd "$candidate/lib/absolute"
+    printf '%s 0777 lib/absolute\n' "$(printf %s /etc/passwd | sha256sum | cut -d' ' -f1)" >>"$candidate/MANIFEST"
+    reject 'absolute symlink'
+    bad_stage escape
+    ln -s ../../outside "$candidate/lib/escape"
+    printf '%s 0777 lib/escape\n' "$(printf %s ../../outside | sha256sum | cut -d' ' -f1)" >>"$candidate/MANIFEST"
+    reject 'leaves the build'
+    bad_stage chained-escape
+    ln -s .. "$candidate/lib/pivot"
+    ln -s pivot/../outside "$candidate/lib/escape"
+    printf '%s 0777 lib/pivot\n' "$(printf %s .. | sha256sum | cut -d' ' -f1)" >>"$candidate/MANIFEST"
+    printf '%s 0777 lib/escape\n' "$(printf %s pivot/../outside | sha256sum | cut -d' ' -f1)" >>"$candidate/MANIFEST"
+    reject 'leaves the build'
+    bad_stage fifo
+    mkfifo "$candidate/fifo"
     reject 'special file'
-else
-    reject_special_metadata socket S_IFSOCK
-fi
-bad_stage block-device
-reject_special_metadata device S_IFBLK
-bad_stage device
-reject_special_metadata device S_IFCHR
+    bad_stage setuid
+    chmod u+s "$candidate/$reject_executable"
+    reject 'setuid or setgid'
+    bad_stage setgid
+    chmod g+s "$candidate/lib"
+    reject 'setuid or setgid'
+    bad_stage hardlink
+    ln "$candidate/$reject_payload" "$W/cache/outside"
+    reject 'hard link to outside'
+    bad_stage hardlink-symlink
+    ln -s "$reject_payload" "$candidate/link"
+    manifest
+    ln -P "$candidate/link" "$W/cache/outside-symlink"
+    reject 'hard link to outside'
+    bad_stage manifest-symlink
+    mv "$candidate/MANIFEST" "$W/cache/external-manifest"
+    ln -s ../../external-manifest "$candidate/MANIFEST"
+    reject "unsafe 'MANIFEST'"
+    bad_stage stale
+    printf 'kwin-6.8.2-1\n' >>"$candidate/$reject_inventory"
+    manifest
+    reject 'kwin-6.8.2-1 is not installed'
+    bad_stage incomplete-stamp
+    sed -i '/^qt6-wayland-/d' "$candidate/$reject_inventory"
+    manifest
+    reject "$reject_inventory missing required packages: qt6-wayland"
+    bad_stage package-lock
+    touch "$PH_PACMAN_LOCK"
+    reject 'package update in progress'
+    rm "$PH_PACMAN_LOCK"
+
+    bad_stage socket
+    if (cd "$candidate" && /usr/bin/python3 -I -c 'import socket; sock = socket.socket(socket.AF_UNIX); sock.bind("socket")') 2>/dev/null; then
+        reject 'special file'
+    else
+        reject_special_metadata socket S_IFSOCK
+    fi
+    bad_stage block-device
+    reject_special_metadata device S_IFBLK
+    bad_stage device
+    reject_special_metadata device S_IFCHR
+}
+
+run_rejection_checks session
 
 t failure-status
 expect_contains "$(ph status)" "last failure: publish rejected bad-device"
@@ -396,6 +421,7 @@ app=$PH_STOCK_PREFIX/usr/lib/plasma-handoff
 mkdir -p "$app"
 install -m755 "$tool" "$guard" "$app/"
 install -m644 "$helper" "$app/publish.py"
+install -m644 "$repo/lib/greeter.sh" "$app/"
 cp -a "$repo/config" "$app/"
 symlink=$PH_STOCK_PREFIX/usr/bin/plasma-handoff
 ln -s ../lib/plasma-handoff/plasma-handoff "$symlink"
@@ -507,5 +533,210 @@ out=$(PLASMA_HANDOFF_MODE=user PLASMA_HANDOFF_SEED_DIR="$W/offline mirrors" ph m
 expect_contains "$out" 'fixture reached dependencies'
 expect_contains "$(cat "$W/git.log")" "clone -q --mirror $W/configured/kwin.git "
 expect_not_contains "$(cat "$W/git.log")" "$W/offline mirrors"
+
+t greeter-shares-kwin-mirror
+fake_pkg "$W/local" plasma-login-manager 6.8.3-1
+mkdir "$W/offline mirrors/plasma-login-manager.git"
+: >"$W/git.log"
+out=$(PLASMA_HANDOFF_SEED_DIR="$W/offline mirrors" ph build)
+expect_eq "$?" 10
+expect_eq "$(grep -Fc "clone -q --shared --no-checkout $W/cache/git/kwin.git " "$W/git.log")" 2
+expect_contains "$(cat "$W/git.log")" "clone -q --mirror $W/offline mirrors/plasma-login-manager.git "
+expect_contains "$(cat "$W/git.log")" "$W/cache/greeter/runs/"
+
+t greeter-rejections
+unset PH_HOOKS PLASMA_HANDOFF_DATA
+setup greeter-rejections
+fake_pkg "$W/local" plasma-login-manager 6.8.3-1
+new_stage b1 greeter
+manifest
+expect_contains "$(root_ph publish greeter)" 'greeter: published b1'
+touch -d @1 "$candidate"
+new_stage b2 greeter
+manifest
+expect_contains "$(root_ph publish greeter)" 'greeter: published b2'
+expect_contains "$(root_ph rollback greeter)" 'greeter-rollback: current b1, previous b2'
+run_rejection_checks greeter
+expect_eq "$(current 2>/dev/null)" ''
+
+setup_flavours() {
+    setup "$1"
+    fake_pkg "$W/local" plasma-login-manager 6.8.3-1
+    fake_pkg "$W/local" kdecoration 6.8.3-1
+    export PH_HOOKS=$W/hooks FAKE_DIR=$W FAKE_PLASMASHELL=/usr/bin/true
+    export FAKE_LIB=$(readlink -f /usr/lib/libz.so.1)
+    export PH_NO_NICE=1 PLASMA_HANDOFF_DATA=$W/data
+    mkdir "$W/data"
+    cp -a "$repo"/{config,patches} "$W/data/"
+    ln -s "$repo/tests" "$W/data/tests"
+    ln -s "$repo/tests/maint-hooks.sh" "$W/maint-hooks.sh"
+    cat >"$W/hooks" <<'EOF'
+source "$FAKE_WORLD/maint-hooks.sh"
+wait_quiet() { echo 'fixture load'; }
+EOF
+    cat >"$W/bin/cmake" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$FAKE_WORLD/cmake.log"
+[[ $1 == --build ]] || exit 0
+mkdir -p "$2/bin"
+if [[ ${2##*/} == kwin ]]; then
+    cp "$FAKE_WORLD/bin/kwin-smoke" "$2/bin/kwin_wayland"
+    printf 'fixture libkwin\n' >"$2/bin/libkwin.so.6"
+else
+    cp "$FAKE_WORLD/bin/wallpaper-smoke" "$2/bin/plasma-login-wallpaper"
+fi
+EOF
+    cat >"$W/bin/ldd" <<'EOF'
+#!/usr/bin/env bash
+copy=${!#}
+[[ $copy == */greeter/staging/* ]] || exec /usr/bin/ldd "$@"
+[[ $1 == -r && $LD_LIBRARY_PATH == "${copy%/*}" ]] || exit 1
+printf '%s\n' "${copy##*/}" >>"$FAKE_WORLD/ldd.log"
+if [[ $copy == */kwin_wayland ]]; then
+    printf '123: binding file %s [0] to /usr/lib/libQt6Core.so.6 [0]: normal symbol api [Qt_6_PRIVATE_API]\n' "$copy" >"$LD_DEBUG_OUTPUT.fixture"
+    printf '123: binding file %s [0] to /usr/lib/ignore.so [0]: normal symbol \140QtPrivate\047\n' "$copy" >>"$LD_DEBUG_OUTPUT.fixture"
+elif [[ $copy == */plasma-login-wallpaper ]]; then
+    printf '123: binding file %s [0] to /usr/lib/libkdecoration.so.3 [0]: normal symbol \140KDecorationPrivate\047\n' "$copy" >"$LD_DEBUG_OUTPUT.fixture"
+fi
+EOF
+    cat >"$W/bin/pacman" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+    -Qo) exit 0 ;;
+    -Qqo)
+        [[ $# == 3 && " $* " == *' /usr/lib/libQt6Core.so.6 '* && " $* " == *' /usr/lib/libkdecoration.so.3 '* ]] || exit 1
+        printf '%s\n' qt6-base kdecoration
+        ;;
+    *) exit 1 ;;
+esac
+EOF
+    cat >"$W/bin/dbus-run-session" <<'EOF'
+#!/bin/sh
+[ "$1" = -- ] || exit 1
+shift
+exec "$@"
+EOF
+    cat >"$W/bin/kwin-smoke" <<'EOF'
+#!/usr/bin/env bash
+[[ " $* " == *' --virtual '* && " $* " == *' --exit-with-session '* ]] || exit 1
+[[ $(head -n 1 "$KWIN_LOGIN_VM_WALLPAPER") == P3 ]] || exit 1
+[[ ! -e $FAKE_WORLD/greeter-test-fails ]] || exit 0
+echo 'logout-holder backdrop: first paint'
+EOF
+    cat >"$W/bin/wallpaper-smoke" <<'EOF'
+#!/bin/sh
+[ "$QT_QPA_PLATFORM" = offscreen ] || exit 1
+touch "$XDG_RUNTIME_DIR/wallpaper-ready"
+exec sleep 20
+EOF
+    cat >"$W/bin/gdbus" <<'EOF'
+#!/usr/bin/env bash
+[[ $* == 'wait --session --timeout 10 org.kde.plasma.wallpaper' ]] || exit 1
+for _ in {1..20}; do
+    [[ ! -e $XDG_RUNTIME_DIR/wallpaper-ready ]] || exit 0
+    sleep 0.05
+done
+exit 1
+EOF
+    chmod +x "$W"/bin/*
+}
+
+t build-both-flavours
+setup_flavours dual
+out=$(INVOCATION_ID=initial ph build)
+expect_eq "$?" 0
+expect_eq "$(grep -c 'build: staged' <<<"$out")" 2
+out=$(INVOCATION_ID=initial root_ph publish)
+expect_eq "$?" 0
+session_first=$(current)
+greeter_first=$(current greeter-)
+greeter=$W/lib/$greeter_first
+expect_contains "$session_first" builds/
+expect_contains "$greeter_first" greeter/
+expect_eq "$(cat "$greeter/PACKAGES")" $'kdecoration-6.8.3-1\nkwin-6.8.3-1\nplasma-login-manager-6.8.3-1\nqt6-base-6.8.3-1\nqt6-wayland-6.8.3-1'
+expect_contains "$(cat "$greeter/MANIFEST")" '0755 kwin_wayland'
+expect_contains "$(cat "$greeter/MANIFEST")" '0755 plasma-login-wallpaper'
+expect_contains "$(cat "$greeter/TESTS")" 'gating kwin pass'
+expect_contains "$(cat "$greeter/TESTS")" 'gating wallpaper pass'
+expect_eq "$(cat "$W/ldd.log")" $'kwin_wayland\nlibkwin.so.6\nplasma-login-wallpaper'
+expect_contains "$(cat "$W/cmake.log")" '--target plasma-login-wallpaper'
+out=$(ph status)
+expect_contains "$out" $'session:\nlast result:'
+expect_contains "$out" $'greeter:\nlast result:'
+expect_contains "$out" "greeter-current:  ${greeter_first##*/}"
+
+t greeter-series-validation
+greeter_series=$W/data/patches/greeter/kwin/series
+printf 'missing-greeter.patch\n' >>"$greeter_series"
+out=$(INVOCATION_ID=bad-series ph build)
+expect_eq "$?" 10
+expect_contains "$out" "up to date: ${session_first##*/}"
+expect_contains "$out" 'missing-greeter.patch listed in patches/greeter/kwin/series'
+sed -i '$d' "$greeter_series"
+
+t greeter-key-independence
+greeter_patch=$W/data/patches/greeter/plasma-login-manager/plasma-login-manager-6.8.3-logout-vm-wallpaper.patch
+session_patch=$W/data/patches/kwin/kwin-6.8.3-splash-hold.patch
+echo 'fixture changed the greeter patch' >>"$greeter_patch"
+out=$(INVOCATION_ID=greeter-update ph build)
+expect_eq "$?" 0
+expect_contains "$out" "up to date: ${session_first##*/}"
+expect_eq "$(grep -c 'build: staged' <<<"$out")" 1
+out=$(INVOCATION_ID=greeter-update root_ph publish)
+expect_eq "$?" 0
+expect_eq "$(current)" "$session_first"
+greeter_second=$(current greeter-)
+expect_eq "$(previous greeter-)" "$greeter_first"
+expect_not_contains "$greeter_second" "$greeter_first"
+expect_contains "$(root_ph rollback greeter)" "greeter-rollback: current ${greeter_first##*/}"
+expect_eq "$(current greeter-)" "$greeter_first"
+expect_eq "$(previous greeter-)" "$greeter_second"
+expect_eq "$(current)" "$session_first"
+
+t greeter-gate-failure-publishes-session
+echo 'fixture changed the greeter again' >>"$greeter_patch"
+echo 'fixture changed session' >>"$session_patch"
+touch "$W/greeter-test-fails"
+out=$(INVOCATION_ID=greeter-fails ph build)
+expect_eq "$?" 10
+expect_contains "$out" 'greeter kwin smoke test failed'
+out=$(INVOCATION_ID=greeter-fails root_ph publish)
+expect_eq "$?" 1
+expect_contains "$out" 'greeter: build failed: greeter kwin smoke test failed'
+expect_eq "$(current greeter-)" "$greeter_first"
+session_second=$(current)
+expect_not_contains "$session_second" "$session_first"
+expect_eq "$(previous)" "$session_first"
+expect_contains "$(cat "$W/lib/status")" "published ${session_second##*/}"
+expect_contains "$(cat "$W/lib/greeter-status")" 'last failure: build failed: greeter kwin smoke test failed'
+
+t session-gate-failure-publishes-greeter
+rm "$W/greeter-test-fails"
+echo 'fixture changed the greeter to retry' >>"$greeter_patch"
+echo 'fixture changed session to fail' >>"$session_patch"
+touch "$W/tests-fail"
+out=$(INVOCATION_ID=session-fails ph build)
+expect_eq "$?" 10
+expect_contains "$out" 'tests failed: private-colour'
+out=$(INVOCATION_ID=session-fails root_ph publish)
+expect_eq "$?" 1
+expect_contains "$out" 'greeter: published '
+expect_eq "$(current)" "$session_second"
+expect_not_contains "$(current greeter-)" "$greeter_first"
+expect_eq "$(previous greeter-)" "$greeter_first"
+expect_contains "$(cat "$W/lib/status")" 'last failure: build failed: tests failed: private-colour'
+
+t interrupted-greeter-publishes-completed-session
+unset PH_HOOKS PLASMA_HANDOFF_DATA
+setup interrupted
+new_stage ready-session
+manifest
+printf 'stopped\ngreeter\n' >"$PH_SYSTEM_RUNTIME/build-flavour"
+out=$(INVOCATION_ID=stopped SERVICE_RESULT=timeout EXIT_CODE=killed EXIT_STATUS=TERM root_ph publish --build-failed)
+expect_eq "$?" 0
+expect_contains "$out" 'published ready-session'
+expect_contains "$out" 'greeter: build failed: timeout killed TERM'
+expect_eq "$(current)" builds/ready-session
+expect_eq "$(current greeter- 2>/dev/null)" ''
 
 finish

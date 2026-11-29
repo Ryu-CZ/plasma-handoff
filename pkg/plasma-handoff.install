@@ -23,15 +23,19 @@ pre_remove() {
 }
 
 post_remove() {
-    local state=/var/lib/plasma-handoff current previous build
+    local state=/var/lib/plasma-handoff tree prefix current previous build
     rm -rf -- /var/cache/plasma-handoff
-    current=$(readlink -f -- "$state/current") || current=
-    previous=$(readlink -f -- "$state/previous") || previous=
-    for build in "$state"/builds/*; do
-        [ -d "$build" ] && [ ! -L "$build" ] || continue
-        if [ "$build" != "$current" ] && [ "$build" != "$previous" ]; then
-            rm -rf -- "$build"
-        fi
+    for tree in builds greeter; do
+        prefix=
+        [ "$tree" != greeter ] || prefix=greeter-
+        current=$(readlink -f -- "$state/${prefix}current") || current=
+        previous=$(readlink -f -- "$state/${prefix}previous") || previous=
+        for build in "$state/$tree"/*; do
+            [ -d "$build" ] && [ ! -L "$build" ] || continue
+            if [ "$build" != "$current" ] && [ "$build" != "$previous" ]; then
+                rm -rf -- "$build"
+            fi
+        done
     done
     printf '%s\n' 'Current and previous builds were kept for running Plasma sessions. After reboot, you can remove /var/lib/plasma-handoff to reclaim the space.'
 }

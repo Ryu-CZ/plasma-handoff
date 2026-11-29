@@ -34,6 +34,10 @@ From the repository root, use a clean commit with the package test code and
 the existing guest image and source mirrors. Build the package without
 installing it on the host.
 
+For the greeter build, the image needs `plasma-login-manager`. Seed the
+matching upstream tag in the `plasma-login-manager.git` mirror under
+`~/.cache/plasma-handoff-maint/git/` before making the offline payload.
+
 ```bash
 C=$HOME/.cache/plasma-handoff-maint/vm
 (cd pkg && makepkg -f --nodeps --noconfirm)

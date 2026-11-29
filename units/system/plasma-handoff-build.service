@@ -5,6 +5,9 @@ Description=Build, test and publish the system Plasma handoff build
 Type=oneshot
 User=plasma-handoff
 ExecStart=/usr/lib/plasma-handoff/plasma-handoff build
+# Code 10 means both flavours were attempted and at least one failed. The
+# publisher reports each result and publishes any successful flavour.
+SuccessExitStatus=10
 ExecStartPost=+/usr/lib/plasma-handoff/plasma-handoff publish
 ExecStopPost=+/usr/lib/plasma-handoff/plasma-handoff publish --build-failed
 CacheDirectory=plasma-handoff
