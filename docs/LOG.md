@@ -1,0 +1,38 @@
+# Log
+
+Dated results, newest first. Current state is in the [README](../README.md).
+
+## 2026-11-29
+
+### VM package test: 13 of 13
+
+`vm/run.sh CACHE package` with package `r8.g5719bf5`. CachyOS guest, Plasma
+6.8.3, Qt 6.12.1, 12 vCPU, no network, software GL, `/dev/udmabuf` only.
+
+| Check | Result |
+|---|---|
+| Offline `pacman -U`, files, build user, root-owned directories | Pass |
+| Not enabled after install; timer off; `status` as a normal user | Pass |
+| Guard before build, and before `enable` | Stock, with the reason logged |
+| Build service: build, gating tests, root publish | Pass: 10 min wall clock, 7.7 GB peak |
+| Guard after `enable` | Patched |
+| Guard with the patched `kwin_wayland_wrapper` made group-writable | Stock: "unsafe ownership, permissions or target" |
+| Publish of a staged build with one file changed after MANIFEST | Rejected; current unchanged |
+| Reinstall through pacman | Hook queued the service; "up to date", no rebuild |
+| Rollback | Skipped: no previous build |
+| `pacman -R` | Tool, units, cache and `/etc/plasma-handoff` gone; current build, logs and status kept |
+| Guard drop-in command after removal | Falls back to `/usr/bin/kwin_wayland_wrapper` |
+
+Earlier runs of the same test found two bugs, both fixed:
+- `libnotify` was a hard dependency; it is optional (`39f2474`).
+- `status` failed with `HOME: unbound variable` when started without HOME (`5719bf5`).
+
+Not tested: a real login with the package, rollback with two builds, a
+real Plasma version update, NVIDIA, more than one user logged in.
+
+### Lock tests at idle CPU weight
+
+From the per-user tool in its VM guest: at `CPUWeight=idle` 5 of 85 runs
+failed at KWin's test connection setup (lockscreen.cpp:246); at normal weight 78
+of 78 passed. The package builds at idle priority (`chrt --idle`, nice 19,
+idle I/O) and runs the gating tests at normal priority.

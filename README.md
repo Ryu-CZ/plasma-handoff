@@ -67,7 +67,7 @@ internal display.
 | Build and tests as a system user, no session | Works | VM guest: full build in about 11 min, 78 of 78 test runs at normal CPU weight |
 | Gating tests at idle CPU weight | 5 of 85 runs fail at KWin's test connection setup | Likely CPU starvation. Tests will run at normal weight |
 | Logout handoff | Not in this repo yet | |
-| Arch package and pacman hook | Ready for migration testing | |
+| Arch package and pacman hook | Works in a VM: install, build, publish, guard, hook, removal (13 of 13) | [docs/LOG.md](docs/LOG.md). Not yet on real hardware |
 | NVIDIA, multiple monitors, hotplug | Untested | |
 
 Lock-handoff limits: only colour and static image wallpapers are cached;
