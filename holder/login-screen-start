@@ -1,0 +1,25 @@
+#!/bin/sh
+# Upstream plasmalogin finds this on its private starter search path.
+script=$(/usr/bin/readlink -f -- "$0")
+here=${script%/*}
+prefix=
+config=/etc/plasma-handoff
+if [ "${PH_TEST:-0}" = 1 ]; then
+    prefix=${PH_STOCK_PREFIX:-}
+    config=${PH_SYSTEM_CONFIG:?}
+fi
+
+if [ -f "$config/greeter-enabled" ] && [ ! -e "$config/disabled" ] &&
+    [ ! -L "$config/disabled" ] && "$prefix/usr/bin/timeout" 2 "$here/greeter-start" --check >/dev/null 2>&1; then
+    if ! error=$("$prefix/usr/bin/timeout" 100 "$prefix/usr/bin/systemctl" --user --job-mode=fail stop \
+        plasma-login-wayland.target plasma-login-kwin_wayland.service 2>&1); then
+        "$prefix/usr/bin/logger" -t plasma-handoff -- "could not stop the previous login screen: $error"
+    fi
+fi
+
+# Preserve an existing local starter while the package is present, including
+# v7 during migration. Only the login manager's private path contains this wrapper.
+if [ -x "$prefix/usr/local/bin/startplasma-login-wayland" ]; then
+    exec "$prefix/usr/local/bin/startplasma-login-wayland" "$@"
+fi
+exec "$prefix/usr/bin/startplasma-login-wayland" "$@"

@@ -8,7 +8,8 @@
 #   plasma-handoff reset             clear crash-loop counters
 #   plasma-handoff health [--watch]  check the running session, reset counters,
 #                                     record loaded packages for the next build
-#   plasma-handoff greeter           check the login-screen bundle (read only)
+#   plasma-handoff greeter [enable|disable|status]
+#                                    manage the packaged logout handoff as root
 #   plasma-handoff observe           record packages the running session loads
 # System mode commands: build, publish, enable, disable, rollback, status.
 #
@@ -31,10 +32,12 @@ fi
 default_data=$self_dir
 publisher=$self_dir/publish.py
 greeter_tools=$self_dir/greeter.sh
+holder_tools=$self_dir/holder
 if [[ ! -d $default_data/config ]]; then
     default_data=$self_dir/..
     publisher=$default_data/lib/publish.py
     greeter_tools=$default_data/lib/greeter.sh
+    holder_tools=$default_data/holder
 fi
 if [[ $handoff_mode == user || ${PH_TEST:-0} == 1 ]]; then
     default_data=${PLASMA_HANDOFF_DATA:-$default_data}
@@ -1499,7 +1502,7 @@ cmd_system_status() {
         echo "next login, $role: $(guard_says "$role")"
     done
     echo 'greeter:'
-    (select_flavour greeter; system_build_status)
+    system_greeter_status
 }
 
 system_build_status() {
@@ -1608,6 +1611,75 @@ cmd_greeter() {
     echo "greeter check done"
 }
 
+system_greeter_status() (
+    select_flavour greeter
+    system_build_status
+    if [[ -f $config/greeter-enabled ]]; then
+        echo 'greeter enabled: yes'
+    else
+        echo 'greeter enabled: no'
+    fi
+    if [[ -e $config/disabled || -L $config/disabled ]]; then
+        echo "greeter kill switch: $config/disabled present"
+    fi
+)
+
+check_legacy_holder() {
+    local base=/usr/local/lib/logout-holder file
+    local -a files=(
+        "$base/"{logout-holder,greeter-start,PACKAGES,MANIFEST,wallpaper-fallback,xdg/kwinrc}
+        "$base/greeter/"{kwin_wayland,libkwin.so.6,plasma-login-wallpaper}
+        /usr/local/bin/startplasma-login-wayland
+        /etc/systemd/system/logout-holder.service
+        /etc/xdg/plasma-workspace/shutdown/logout-holder
+        /etc/polkit-1/rules.d/60-logout-holder.rules
+        /etc/systemd/user/{plasma-login-kwin_wayland,plasma-wallpaper}.service.d/80-logout-holder.conf
+    )
+    for file in "${files[@]}"; do
+        if [[ -e $stock_prefix$file || -L $stock_prefix$file ]]; then
+            echo "v7 logout holder file present: $file" >&2
+            echo 'From the original v7 bundle directory, first run: sudo bash ./install.sh --restore' >&2
+            return 1
+        fi
+    done
+}
+
+greeter_recovery() {
+    echo 'If the login screen fails, press Ctrl+Alt+F3, sign in and run sudo plasma-handoff greeter disable.'
+    echo 'To reload the login manager, run sudo systemctl restart plasmalogin from the console. This ends its current session.'
+}
+
+cmd_system_greeter() {
+    (($# <= 1)) || { echo 'usage: plasma-handoff greeter enable|disable|status' >&2; return 2; }
+    require_root greeter
+    case ${1:-status} in
+        status) system_greeter_status ;;
+        enable)
+            check_legacy_holder || return 1
+            "$holder_tools/greeter-start" --published || return 1
+            mkdir -p -- "$config"
+            local marker
+            marker=$(mktemp -- "$config/.greeter-enabled.XXXXXX")
+            chmod 644 -- "$marker"
+            mv -fT -- "$marker" "$config/greeter-enabled"
+            echo 'Greeter handoff enabled.'
+            greeter_recovery
+            ;;
+        disable)
+            local rc=0
+            rm -f -- "$config/greeter-enabled"
+            if [[ -d $stock_prefix/run/systemd/system || ${PH_TEST:-0} == 1 ]]; then
+                "$systemctl_cmd" stop plasma-handoff-logout-holder.service || rc=1
+            fi
+            "$holder_tools/sync-greeter-outputs.sh" --restore || rc=1
+            echo 'Greeter handoff disabled.'
+            greeter_recovery
+            return "$rc"
+            ;;
+        *) echo 'usage: plasma-handoff greeter enable|disable|status' >&2; return 2 ;;
+    esac
+}
+
 if [[ $handoff_mode == system ]]; then
     # shellcheck source=../lib/greeter.sh
     source "$greeter_tools"
@@ -1623,6 +1695,7 @@ if [[ $handoff_mode == system ]]; then
         publish) shift; cmd_publish "$@"; exit ;;
         enable | disable) cmd_toggle "$1"; exit ;;
         status) cmd_system_status; exit ;;
+        greeter) shift; cmd_system_greeter "$@"; exit ;;
         maint) echo 'use plasma-handoff build in system mode' >&2; exit 2 ;;
     esac
 fi
@@ -1635,6 +1708,6 @@ reset) cmd_reset ;;
 health) shift; cmd_health "$@" ;;
 observe) cmd_observe ;;
 greeter) cmd_greeter ;;
--h | --help | help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+-h | --help | help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
 *) echo "unknown command $1" >&2; exit 2 ;;
 esac

@@ -1,0 +1,410 @@
+#!/usr/bin/python3 -I
+"""Keep the departing desktop's last frame on screen until the login screen appears.
+
+Started as plasma-handoff-logout-holder.service by Plasma's shutdown hook, before
+the desktop stops. Plasma runs that hook for logout, shutdown and restart
+alike, without saying which.
+
+1. Opens each graphics card that drives a screen, without taking control
+   (DRM master). While any process has the card open, the kernel does not put
+   the text console back when the desktop's compositor closes it, so the
+   compositor's last frame stays on screen. Then lets the hook return.
+2. Waits for plasma-shutdown to finish. For a logout it exits right after
+   asking systemd to stop the desktop; for shutdown or restart it first asks
+   logind, which checks that the asking session is still in front. So switch
+   console only after plasma-shutdown has exited with no shutdown or restart
+   under way; otherwise leave everything as it is (the stock behaviour).
+3. Puts the login screen's console (VT) in graphics mode and switches to it,
+   so the departing console's return to text mode happens out of sight.
+4. (Right after step 1, for logout, shutdown and restart alike.) Copies the
+   departing user's display settings (kwinoutputconfig.json) to the login
+   screen, which reads them when its compositor starts: a moment later, or
+   at the next boot. With different settings (e.g. RGB range, bit depth) it
+   would change the mode and the monitor would re-sync, showing black; the
+   same applies when the desktop takes over from the login screen. Read as that user,
+   checked to be KWin's format, written atomically; the first copy keeps the
+   login screen's own file as .before-plasma-handoff (greeter disable restores it).
+5. Exits shortly after the login screen's compositor has the card open.
+
+With --cleanup (ExecStopPost): if no login screen compositor is running and
+its console is in front, put that console back in text mode, as without this
+helper. The service is stopped at shutdown, so it cannot delay one.
+"""
+import fcntl
+import glob
+import json
+import os
+import pwd
+import re
+import socket
+import stat
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (HERE, ROOT, TEST, Rejected, directory, published_build, read_regular,
+                    require_enabled)
+
+GREETER_USER = "plasmalogin"
+GREETER_VT = 1
+GREETER_OUTPUTS = ROOT / "var/lib/plasmalogin/.config/kwinoutputconfig.json"
+VT_TOUCHED = ROOT / "run/plasma-handoff-logout-holder/vt-graphics"
+OUTPUTS_LIMIT = 1 << 20  # bytes; the file is about 16 KiB
+DECIDE = 10.0  # seconds to wait for plasma-shutdown to exit
+LIMIT = 15.0   # seconds to wait for the login screen compositor
+LINGER = 2.0   # seconds to keep the card open after it appears
+KDSETMODE, KD_TEXT, KD_GRAPHICS = 0x4B3A, 0, 1
+VT_ACTIVATE = 0x5606
+DRM_IOCTL_DROP_MASTER = 0x641F
+
+
+def log(*words):
+    print(f"{time.monotonic():.3f}", *words, flush=True)
+
+
+def notify(state):
+    path = os.environ.get("NOTIFY_SOCKET", "")
+    if not path:
+        return
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC) as s:
+        s.connect(path)
+        s.sendall(state.encode())
+
+
+def loginctl(*args):
+    result = subprocess.run(["/usr/bin/loginctl", *args], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def active_session():
+    """(uid, vt) of seat0's active session, or None."""
+    session = loginctl("show-seat", "seat0", "-p", "ActiveSession", "--value")
+    if not session:
+        return None
+    fields = dict(line.split("=", 1) for line in loginctl(
+        "show-session", session, "-p", "User", "-p", "VTNr").splitlines() if "=" in line)
+    try:
+        return int(fields["User"]), int(fields["VTNr"])
+    except (KeyError, ValueError):
+        return None
+
+
+def foreground_vt():
+    with open("/sys/class/tty/tty0/active") as f:
+        return int(f.read().strip().removeprefix("tty"))
+
+
+def processes(uid, prefix):
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            with open(f"/proc/{entry.name}/comm") as comm:
+                if comm.read().startswith(prefix):
+                    yield int(entry.name)
+        except OSError:
+            pass  # The process exited while we looked.
+
+
+def has_card_open(pid):
+    try:
+        return any(os.readlink(fd.path).startswith("/dev/dri/card")
+                   for fd in os.scandir(f"/proc/{pid}/fd"))
+    except OSError:
+        return False
+
+
+def greeter_compositors(uid):
+    return list(processes(uid, "kwin_wayland"))
+
+
+def shutting_down():
+    """True once a shutdown or restart has been accepted (or is pending)."""
+    state = subprocess.run(["/usr/bin/systemctl", "is-system-running"],
+                           capture_output=True, text=True).stdout.strip()
+    if state == "stopping":
+        return True
+    reply = subprocess.run(
+        ["/usr/bin/busctl", "get-property", "org.freedesktop.login1",
+         "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+         "PreparingForShutdown"], capture_output=True, text=True).stdout.strip()
+    return reply == "b true"
+
+
+def set_vt_mode(mode):
+    fd = os.open(f"/dev/tty{GREETER_VT}", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(fd, KDSETMODE, mode)
+    finally:
+        os.close(fd)
+
+
+def open_cards():
+    """Open cards with an enabled connector; never keep DRM master."""
+    cards = []
+    for path in sorted(glob.glob("/sys/class/drm/card*")):
+        name = os.path.basename(path)
+        if not re.fullmatch(r"card\d+", name):
+            continue
+        enabled = False
+        for connector in glob.glob(f"{path}/{name}-*/enabled"):
+            with open(connector) as f:
+                enabled |= f.read().strip() == "enabled"
+        if not enabled:
+            continue  # Opening an idle card could wake it (e.g. a discrete GPU).
+        fd = os.open(f"/dev/dri/{name}", os.O_RDWR | os.O_CLOEXEC)
+        try:
+            # Opening a card that nobody controls makes us its master: give it back.
+            fcntl.ioctl(fd, DRM_IOCTL_DROP_MASTER)
+        except OSError:
+            pass  # Not master, as expected while the desktop owns the card.
+        cards.append((name, fd))
+    return cards
+
+
+def read_as(uid, path):
+    """Contents of path as uid can read it, so a link cannot reach other files."""
+    user = pwd.getpwuid(uid)
+    result = subprocess.run(
+        ["/usr/bin/head", "-c", str(OUTPUTS_LIMIT + 1), "--", path],
+        user=uid, group=user.pw_gid, extra_groups=[], capture_output=True, timeout=2)
+    if result.returncode != 0:
+        raise OSError(result.stderr.decode(errors="replace").strip() or "cannot read")
+    if len(result.stdout) > OUTPUTS_LIMIT:
+        raise OSError("larger than expected")
+    return result.stdout
+
+
+@contextmanager
+def outputs_directory():
+    # The directory is writable by the greeter user. Pin it without following
+    # symlinks and use descriptor-relative operations for all root writes.
+    with directory(GREETER_OUTPUTS.parent) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+
+
+OUTPUT_FILE = GREETER_OUTPUTS.name
+BACKUP = OUTPUT_FILE + ".before-plasma-handoff"
+ABSENT = OUTPUT_FILE + ".none-before-plasma-handoff"
+TEMPORARY = OUTPUT_FILE + ".plasma-handoff-new"
+CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def exists_at(fd, name):
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def unlink_at(fd, name):
+    try:
+        os.unlink(name, dir_fd=fd)
+    except FileNotFoundError:
+        pass
+
+
+def sync_outputs(uid, greeter_uid):
+    source = Path(pwd.getpwuid(uid).pw_dir) / ".config/kwinoutputconfig.json"
+    data = read_as(uid, source)
+    parsed = json.loads(data)
+    if not (isinstance(parsed, list)
+            and all(isinstance(part, dict) and isinstance(part.get("data"), list) for part in parsed)
+            and any(part.get("name") == "outputs" for part in parsed)):
+        raise ValueError("not KWin's output settings")
+    with outputs_directory() as directory_fd:
+        require_enabled()
+        try:
+            previous = read_regular(directory_fd, OUTPUT_FILE, OUTPUTS_LIMIT)
+        except FileNotFoundError:
+            previous = None
+        if previous == data:
+            log("display settings: login screen already has the desktop's")
+            return
+        unlink_at(directory_fd, TEMPORARY)
+        fd = os.open(TEMPORARY, CREATE, 0o644, dir_fd=directory_fd)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                os.fchown(f.fileno(), greeter_uid, pwd.getpwuid(greeter_uid).pw_gid)
+                os.fchmod(f.fileno(), 0o644)
+                f.flush()
+                os.fsync(f.fileno())
+            require_enabled()
+            if not (exists_at(directory_fd, BACKUP) or exists_at(directory_fd, ABSENT)):
+                if previous is None:
+                    os.close(os.open(ABSENT, CREATE, 0o600, dir_fd=directory_fd))
+                else:
+                    os.link(OUTPUT_FILE, BACKUP, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+            os.replace(TEMPORARY, OUTPUT_FILE, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        finally:
+            unlink_at(directory_fd, TEMPORARY)
+    log("display settings: copied the desktop's to the login screen")
+
+
+def prepare_outputs_directory(greeter):
+    with directory(GREETER_OUTPUTS.parent.parent) as home:
+        try:
+            os.mkdir(".config", mode=0o700, dir_fd=home)
+        except FileExistsError:
+            return
+        fd = os.open(".config", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=home)
+        try:
+            os.fchown(fd, greeter.pw_uid, greeter.pw_gid)
+        finally:
+            os.close(fd)
+
+
+def restore_outputs():
+    try:
+        with outputs_directory() as fd:
+            if exists_at(fd, BACKUP):
+                saved = os.stat(BACKUP, dir_fd=fd, follow_symlinks=False)
+                current = os.stat(OUTPUT_FILE, dir_fd=fd, follow_symlinks=False) if exists_at(fd, OUTPUT_FILE) else None
+                if current and stat.S_ISREG(saved.st_mode) and os.path.samestat(saved, current):
+                    # The copy stopped after making the backup, before rename.
+                    unlink_at(fd, BACKUP)
+                else:
+                    read_regular(fd, BACKUP, OUTPUTS_LIMIT)
+                    os.replace(BACKUP, OUTPUT_FILE, src_dir_fd=fd, dst_dir_fd=fd)
+                log("display settings: restored the login screen's previous file")
+            elif exists_at(fd, ABSENT):
+                read_regular(fd, ABSENT, 0)
+                unlink_at(fd, OUTPUT_FILE)
+                unlink_at(fd, ABSENT)
+                log("display settings: removed the copy (there was no previous file)")
+            unlink_at(fd, TEMPORARY)
+    except FileNotFoundError:
+        pass
+
+
+def cleanup(greeter_uid):
+    if greeter_compositors(greeter_uid) or foreground_vt() != GREETER_VT:
+        return
+    set_vt_mode(KD_TEXT)
+    log(f"no login screen: console {GREETER_VT} back in text mode")
+
+
+def main():
+    if os.geteuid() != 0 and not TEST:
+        raise Rejected("logout holder requires root")
+    args = sys.argv[1:]
+    if args == ["--restore-outputs"]:
+        restore_outputs()
+        return
+    if args == ["--cleanup"]:
+        # Undo an earlier VT change even if disable stopped the service.
+        if VT_TOUCHED.is_file():
+            cleanup(pwd.getpwnam(GREETER_USER).pw_uid)
+            VT_TOUCHED.unlink()
+        return
+    if args not in ([], ["--sync-outputs"]):
+        raise Rejected("unknown logout holder arguments")
+    require_enabled()
+    published_build()
+    greeter = pwd.getpwnam(GREETER_USER)
+    greeter_uid = greeter.pw_uid
+    if args == ["--sync-outputs"]:
+        desktop = pwd.getpwnam(os.environ.get("SUDO_USER") or os.getlogin())
+        prepare_outputs_directory(greeter)
+        sync_outputs(desktop.pw_uid, greeter_uid)
+        return
+    # The unit can also be started directly. Check linkage as the service
+    # account before opening any card, without running the loader as root.
+    result = subprocess.run([HERE / "greeter-start", "--check"],
+                            user=greeter_uid, group=greeter.pw_gid, extra_groups=[],
+                            env={"PATH": "/usr/bin"}, timeout=3, check=False)
+    if result.returncode:
+        log("refused: patched greeter failed its startup checks")
+        return
+    session = active_session()
+    if session is None:
+        log("refused: no active session on seat0")
+        return
+    uid, vt = session
+    if uid == greeter_uid or vt in (0, GREETER_VT) or foreground_vt() != vt:
+        log(f"refused: active session uid={uid} vt={vt} is not a desktop in front")
+        return
+    if not any(processes(uid, "plasma-shutdown")):
+        log(f"refused: no Plasma logout in progress for uid={uid}")
+        return
+    if greeter_compositors(greeter_uid):
+        log("refused: a login screen compositor is already running")
+        return
+
+    cards = open_cards()
+    if not cards:
+        log("refused: no card drives a screen")
+        return
+    log("holding", " ".join(name for name, _ in cards), f"from vt={vt}")
+    notify("READY=1")  # The hook returns; plasma-shutdown carries on.
+    # Logout, restart and shutdown alike: the next login screen (now, or at
+    # the next boot) reads these settings when its compositor starts.
+    try:
+        sync_outputs(uid, greeter_uid)
+    except (OSError, ValueError, Rejected, subprocess.SubprocessError) as error:
+        log(f"display settings: not copied ({error})")
+
+    deadline = time.monotonic() + DECIDE
+    while any(processes(uid, "plasma-shutdown")):
+        if time.monotonic() > deadline:
+            log(f"plasma-shutdown still running after {DECIDE:.0f} s: not switching")
+            return
+        time.sleep(.005)
+    if shutting_down():
+        log("shutdown or restart: not switching")
+        return
+    if foreground_vt() != vt:
+        log(f"vt={vt} no longer in front: not switching")
+        return
+    if greeter_compositors(greeter_uid):
+        log("a login screen compositor is already running: not switching")
+        return
+    desktop = any(has_card_open(pid) for pid in processes(uid, "kwin_wayland"))
+    log("logout; desktop compositor", "still has the card" if desktop else "already gone")
+    require_enabled()
+    published_build()
+    VT_TOUCHED.touch(mode=0o600)
+    set_vt_mode(KD_GRAPHICS)
+    fd = os.open(f"/dev/tty{GREETER_VT}", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(fd, VT_ACTIVATE, GREETER_VT)
+    finally:
+        os.close(fd)
+    deadline = time.monotonic() + 2
+    while foreground_vt() != GREETER_VT:
+        if time.monotonic() > deadline:
+            log("switch to the login screen console timed out")
+            if foreground_vt() != GREETER_VT:
+                set_vt_mode(KD_TEXT)  # Leave the hidden console as it was.
+            return
+        time.sleep(.005)
+    log(f"switched to vt={GREETER_VT}")
+
+    deadline = time.monotonic() + LIMIT
+    while time.monotonic() < deadline:
+        require_enabled()
+        if any(has_card_open(pid) for pid in greeter_compositors(greeter_uid)):
+            log("login screen compositor has the card")
+            time.sleep(LINGER)
+            return
+        time.sleep(.01)
+    log(f"no login screen compositor after {LIMIT:.0f} s")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, Rejected, ValueError, subprocess.SubprocessError) as error:
+        log(error)
+        sys.exit(1)

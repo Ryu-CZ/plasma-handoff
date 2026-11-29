@@ -1,0 +1,129 @@
+#!/usr/bin/python3 -I
+"""Select a published greeter copy, or run the vendor program."""
+
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+from urllib.parse import unquote, urlsplit
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (COPIES, HERE, ROOT, Rejected, checked_linkage, published_build,
+                     require_enabled)
+
+KWIN_UNIT = "plasma-login-kwin_wayland.service"
+KWIN_FALLBACK = (str(ROOT / "usr/bin/kwin_wayland"), "--no-lockscreen",
+                 "--no-global-shortcuts", "--no-kactivities",
+                 "--inputmethod", "plasma-keyboard", "--locale1")
+
+
+def log(message):
+    try:
+        subprocess.run([ROOT / "usr/bin/logger", "-t", "plasma-handoff", "--", message],
+                       check=False, timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    print(message, file=sys.stderr, flush=True)
+
+
+def vendor_command(unit_name):
+    unit = ROOT / "usr/lib/systemd/user" / unit_name
+    try:
+        in_service = False
+        commands = []
+        for raw in unit.read_text().splitlines():
+            line = raw.strip()
+            if line.startswith("["):
+                in_service = line == "[Service]"
+            key, separator, command = line.partition("=")
+            if in_service and separator and key.rstrip() == "ExecStart":
+                if command.strip():
+                    commands.append(command)
+                else:
+                    commands.clear()
+        # Accept one literal command. Expansions and escapes require systemd.
+        if len(commands) != 1 or any(char in commands[0] for char in "$%\\"):
+            return None
+        command = commands[0]
+        argv = shlex.split(command)
+        if argv and argv[0].startswith("/") and ";" not in argv:
+            executable = ROOT / argv[0].lstrip("/")
+            if executable.resolve() != HERE / "greeter-start" and os.access(executable, os.X_OK):
+                return [str(executable), *argv[1:]]
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def backdrop():
+    # Read the image selected by the login manager. Other plugins keep their
+    # own wallpaper, and an unavailable image simply leaves the backdrop unset.
+    command = [ROOT / "usr/bin/kreadconfig6", "--file", str(ROOT / "etc/plasmalogin.conf"), "--group", "Greeter"]
+    try:
+        plugin = subprocess.check_output([*command, "--key", "WallpaperPluginId", "--default", "org.kde.image"],
+                                         text=True, timeout=1).strip()
+        if plugin != "org.kde.image":
+            return None
+        value = subprocess.check_output([*command, "--group", "Wallpaper", "--group", plugin,
+                                         "--group", "General", "--key", "Image"], text=True, timeout=1).strip()
+        url = urlsplit(value)
+        if url.scheme == "file" and url.netloc in ("", "localhost"):
+            image = ROOT / unquote(url.path).lstrip("/")
+            if url.path.startswith("/") and image.is_file() and os.access(image, os.R_OK):
+                return str(image)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def main(args):
+    if not args or args[0] not in ("kwin", "wallpaper", "--check", "--published"):
+        print("usage: greeter-start kwin|wallpaper [ARGS...]", file=sys.stderr)
+        return 2
+    role, *arguments = args
+    kwin_command = None
+    try:
+        if role == "kwin":
+            kwin_command = vendor_command(KWIN_UNIT)
+            if kwin_command is None:
+                raise Rejected(f"could not parse {KWIN_UNIT} ExecStart (using built-in KWin command)")
+        if role != "--published":
+            require_enabled()
+        build = published_build()
+        if role == "--published":
+            return 0
+        env = dict(os.environ, LD_LIBRARY_PATH=str(build))
+        copies = {"kwin": COPIES[:2], "wallpaper": COPIES[2:], "--check": COPIES}[role]
+        checked_linkage(build, copies, env)
+        require_enabled()
+        if role == "--check":
+            return 0
+        program = build / copies[0]
+        if role == "kwin":
+            config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+            dirs = os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg"
+            env["XDG_CONFIG_DIRS"] = f"{HERE / 'xdg'}:{config}/kdedefaults:{dirs}"
+            env.pop("KWIN_LOGIN_VM_WALLPAPER", None)
+            if image := backdrop():
+                env["KWIN_LOGIN_VM_WALLPAPER"] = image
+        require_enabled()
+        log(f"greeter-start[{role}]: patched: {program}")
+        vendor_args = kwin_command[1:] if kwin_command else ()
+        os.execve(program, [str(program), *vendor_args, *arguments], env)
+    except (OSError, Rejected, ValueError, subprocess.SubprocessError) as error:
+        if role.startswith("--"):
+            print(error, file=sys.stderr)
+            return 1
+        log(f"greeter-start[{role}]: stock: {error}")
+
+    if role == "kwin":
+        command = kwin_command or KWIN_FALLBACK
+    else:
+        command = vendor_command("plasma-wallpaper.service") or [str(ROOT / "usr/bin/plasma-login-wallpaper")]
+    os.execv(command[0], [*command, *arguments])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

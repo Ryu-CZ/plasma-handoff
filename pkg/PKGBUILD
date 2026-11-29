@@ -14,7 +14,8 @@ depends=(
     plasma-wayland-protocols qcoro vulkan-headers wayland-protocols xorg-xwayland
 )
 optdepends=('ccache: reuse compiled objects across builds'
-            'libnotify: desktop notifications about build results')
+            'libnotify: desktop notifications about build results'
+            'plasma-login-manager: build the standalone greeter copies')
 backup=(etc/plasma-handoff/plasma-handoff.conf)
 install=plasma-handoff.install
 # Keep the source name and replace the URL with git+https://github.com/Ryu-CZ/plasma-handoff.git for remote builds.
@@ -26,7 +27,7 @@ source=(
     plasma-handoff.tmpfiles
 )
 sha256sums=('SKIP'
-            'a106ea8b10c5446b27904daf5b762f42b7f6b485cacbcb790baa522605b471a1'
+            '51e715a61ff0d63350411fd29e1ac8ca276b611bc86a21b3da07df76f9f8a34e'
             '327753e60a05151cba77cb7aac8d7c4a8b823f6e1368314cc19e0a9122ad39fd'
             '325789e8424a2ba54ef0fa517affe5f5e245c5851892b32cd0a7418bea3e7cb7'
             '28e3b4a14d4dc17785f78079ae2c3cf3dc6649b6ca98044d892abe38b7e4aebf')
@@ -42,17 +43,25 @@ package() {
     cd "$srcdir/plasma-handoff-git"
 
     install -Dm755 -t "$app" bin/plasma-handoff bin/guard
-    install -Dm644 lib/publish.py "$app/publish.py"
+    install -Dm644 -t "$app" lib/publish.py lib/greeter.sh
     install -Dm644 -t "$app/config" config/*
-    install -Dm755 tests/lock-integration.sh "$app/tests/lock-integration.sh"
+    install -Dm755 -t "$app/tests" tests/lock-integration.sh tests/greeter-smoke.sh
+    install -Dm755 -t "$app/holder" holder/{greeter-start,login-screen-start,logout-holder,sync-greeter-outputs.sh}
+    install -Dm644 holder/common.py "$app/holder/common.py"
+    install -Dm644 holder/xdg/kwinrc "$app/holder/xdg/kwinrc"
+    install -d "$app/holder/bin"
+    ln -s ../login-screen-start "$app/holder/bin/startplasma-login-wayland"
+    install -Dm755 holder/logout-holder-hook "$pkgdir/etc/xdg/plasma-workspace/shutdown/plasma-handoff-logout-holder"
+    install -Dm644 holder/60-plasma-handoff.rules "$pkgdir/usr/share/polkit-1/rules.d/60-plasma-handoff.rules"
     cp -R patches "$app/"
     install -d "$pkgdir/usr/bin"
     ln -s ../lib/plasma-handoff/plasma-handoff "$pkgdir/usr/bin/plasma-handoff"
 
-    install -Dm644 -t "$pkgdir/usr/lib/systemd/system" units/system/*
+    install -Dm644 -t "$pkgdir/usr/lib/systemd/system" units/system/*.service units/system/*.timer
+    install -Dm644 -t "$pkgdir/usr/lib/systemd/system/plasmalogin.service.d" units/system/plasmalogin.service.d/50-plasma-handoff.conf
     install -Dm644 -t "$user_units" units/user-system/plasma-handoff-health.service
     local unit
-    for unit in plasma-kwin_wayland.service plasma-plasmashell.service; do
+    for unit in plasma-kwin_wayland.service plasma-plasmashell.service plasma-login-kwin_wayland.service plasma-wallpaper.service; do
         install -Dm644 -t "$user_units/$unit.d" "units/user-system/$unit.d/50-plasma-handoff.conf"
     done
     install -d "$user_units/plasma-workspace.target.wants"

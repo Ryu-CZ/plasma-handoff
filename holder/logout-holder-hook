@@ -1,0 +1,17 @@
+#!/bin/sh
+# Called by Plasma before stopping the desktop at logout, restart or shutdown.
+prefix=
+config=/etc/plasma-handoff
+if [ "${PH_TEST:-0}" = 1 ]; then
+    prefix=${PH_STOCK_PREFIX:-}
+    config=${PH_SYSTEM_CONFIG:?}
+fi
+[ -f "$config/greeter-enabled" ] && [ ! -e "$config/disabled" ] && [ ! -L "$config/disabled" ] || exit 0
+
+"$prefix/usr/bin/timeout" 2 "$prefix/usr/lib/plasma-handoff/holder/greeter-start" --check >/dev/null 2>&1 || exit 0
+if "$prefix/usr/bin/timeout" 1 "$prefix/usr/bin/busctl" --user call org.kde.KWin /KWin \
+        org.kde.KWin showDesktop b true >/dev/null 2>&1; then
+    "$prefix/usr/bin/sleep" 0.5
+fi
+"$prefix/usr/bin/timeout" 5 "$prefix/usr/bin/systemctl" start plasma-handoff-logout-holder.service
+exit 0

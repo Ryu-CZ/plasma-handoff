@@ -1,0 +1,19 @@
+[Unit]
+Description=Keep the last desktop frame on screen until the login screen appears
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/etc/plasma-handoff/greeter-enabled
+ConditionPathExists=!/etc/plasma-handoff/disabled
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/plasma-handoff/holder/logout-holder
+ExecStopPost=/usr/lib/plasma-handoff/holder/logout-holder --cleanup
+TimeoutStartSec=5
+TimeoutStopSec=5
+PrivateNetwork=yes
+ProtectHome=read-only
+NoNewPrivileges=yes
+RuntimeDirectory=plasma-handoff-logout-holder
+RuntimeDirectoryMode=0700

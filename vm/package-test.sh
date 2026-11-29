@@ -38,6 +38,17 @@ kwin_dropin=$user_units/plasma-kwin_wayland.service.d/50-plasma-handoff.conf
 shell_dropin=$user_units/plasma-plasmashell.service.d/50-plasma-handoff.conf
 health=plasma-handoff-health.service
 tester_home= tester_runtime= published=
+greeter= greeter_home= greeter_runtime=
+greeter_start=$app/holder/greeter-start
+greeter_outputs=/var/lib/plasmalogin/.config/kwinoutputconfig.json
+greeter_files=(
+    /usr/lib/systemd/system/plasma-handoff-logout-holder.service
+    /usr/lib/systemd/system/plasmalogin.service.d/50-plasma-handoff.conf
+    "$user_units/plasma-login-kwin_wayland.service.d/50-plasma-handoff.conf"
+    "$user_units/plasma-wallpaper.service.d/50-plasma-handoff.conf"
+    /etc/xdg/plasma-workspace/shutdown/plasma-handoff-logout-holder
+    /usr/share/polkit-1/rules.d/60-plasma-handoff.rules
+)
 failed=0
 
 # An unsigned local artifact on the read-only payload is the only package source.
@@ -87,12 +98,13 @@ test_install() {
 
 test_files() {
     local file
-    for file in "$tool" "$app/plasma-handoff" "$app/guard"; do
+    for file in "$tool" "$app/plasma-handoff" "$app/guard" "$greeter_start" \
+        "$app/holder/bin/startplasma-login-wayland" "$app/tests/greeter-smoke.sh"; do
         [[ -x $file ]] || fail "missing executable $file" || return 1
     done
     for file in "/usr/lib/systemd/system/$unit" "/usr/lib/systemd/system/$timer" \
         "$kwin_dropin" "$shell_dropin" "$user_units/$health" "$user_units/plasma-workspace.target.wants/$health" \
-        /usr/share/libalpm/hooks/90-plasma-handoff.hook; do
+        /usr/share/libalpm/hooks/90-plasma-handoff.hook "$app/greeter.sh" "${greeter_files[@]}"; do
         [[ -f $file ]] || fail "missing $file" || return 1
     done
     getent passwd plasma-handoff >"$logs/build-user.log" || fail 'sysusers did not create plasma-handoff' || return 1
@@ -144,7 +156,7 @@ test_guard_before_build() {
 }
 
 test_build() {
-    local seeds=$cache/seeds dropin=/run/systemd/system/$unit.d build bad component greeter
+    local seeds=$cache/seeds dropin=/run/systemd/system/$unit.d build bad component
     local -a components=(kwin plasma-workspace kscreenlocker)
     if pacman -Q plasma-login-manager >/dev/null 2>&1; then
         components+=(plasma-login-manager)
@@ -179,16 +191,6 @@ test_build() {
         grep -Fq "published ${build##*/}" "$logs/status-after-build.log" || fail 'status did not record publication (status-after-build.log)' || return 1
     cp "$build/"{INPUTS,STAMP,TESTS} "$logs/" 2>"$logs/build-metadata.log" || :
     published=$build
-    if [[ ${components[-1]} == plasma-login-manager ]]; then
-        greeter=$(readlink -e "$state/greeter-current") || fail 'greeter-current is missing after build' || return 1
-        [[ -L $state/greeter-current && ${greeter%/*} == "$state/greeter" && -x $greeter/kwin_wayland && -f $greeter/libkwin.so.6 &&
-            -x $greeter/plasma-login-wallpaper && -s $greeter/PACKAGES ]] || fail 'greeter build is incomplete' || return 1
-        bad=$(find "$greeter" \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit) || return 1
-        [[ -z $bad ]] || fail "greeter ownership or permissions are unsafe: $bad" || return 1
-        grep -Fq "published ${greeter##*/}" "$state/greeter-status" || fail 'greeter status did not record publication' || return 1
-        cp "$greeter/PACKAGES" "$logs/greeter-PACKAGES"
-        cp "$greeter/TESTS" "$logs/greeter-TESTS"
-    fi
 }
 
 test_guard_patched() {
@@ -272,18 +274,116 @@ test_rollback() {
         fail 'rollback did not swap current and previous'
 }
 
+test_greeter_build() {
+    local bad
+    greeter=$(readlink -e "$state/greeter-current") || fail 'greeter-current is missing after build' || return 1
+    [[ -L $state/greeter-current && ${greeter%/*} == "$state/greeter" && -x $greeter/kwin_wayland && -f $greeter/libkwin.so.6 &&
+        -x $greeter/plasma-login-wallpaper && -s $greeter/PACKAGES ]] || fail 'greeter build is incomplete' || return 1
+    bad=$(find "$state/greeter-current" "$state/greeter" -maxdepth 0 \
+        \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit) || return 1
+    [[ -n $bad ]] || bad=$(find "$greeter" \( ! -user root -o ! -group root -o -perm /022 \) -print -quit) || return 1
+    [[ -z $bad ]] || fail "greeter ownership or permissions are unsafe: $bad" || return 1
+    grep -Fq "published ${greeter##*/}" "$state/greeter-status" || fail 'greeter status did not record publication' || return 1
+    cp "$greeter/PACKAGES" "$logs/greeter-PACKAGES" &&
+        cp "$greeter/TESTS" "$logs/greeter-TESTS"
+}
+
+greeter_decision() {
+    local log=$1 expected=$2 uid
+    shift 2
+    if [[ -z $greeter_runtime ]]; then
+        uid=$(id -u plasmalogin) && greeter_home=$(getent passwd plasmalogin | cut -d: -f6) &&
+            install -d -m0700 -o plasmalogin -g "$(id -gn plasmalogin)" "/run/user/$uid" ||
+            fail 'could not prepare the plasmalogin user' || return 1
+        greeter_runtime=/run/user/$uid
+    fi
+    timeout -k 3s 20s runuser -u plasmalogin -- env -i PATH=/usr/bin:/bin HOME="$greeter_home" \
+        XDG_RUNTIME_DIR="$greeter_runtime" USER=plasmalogin LOGNAME=plasmalogin \
+        "$@" "$greeter_start" kwin --version >"$log" 2>&1 || :
+    grep -Fq "greeter-start[kwin]: $expected" "$log" || fail "missing greeter decision (${log##*/})"
+}
+
+test_greeter_refused_v7() {
+    local fake=/usr/local/bin/startplasma-login-wayland rc=0
+    [[ ! -e $fake && ! -L $fake ]] || fail "v7 fixture already exists: $fake" || return 1
+    mkdir -p "${fake%/*}" && (set -o noclobber; : >"$fake") || fail 'could not create v7 fixture' || return 1
+    "$tool" greeter enable >"$logs/greeter-refused-v7.log" 2>&1 || rc=$?
+    rm -- "$fake" || fail 'could not remove v7 fixture' || return 1
+    ((rc != 0)) && [[ ! -e $conf/greeter-enabled && ! -L $conf/greeter-enabled ]] &&
+        grep -Fq "$fake" "$logs/greeter-refused-v7.log" &&
+        grep -Fq 'sudo bash ./install.sh --restore' "$logs/greeter-refused-v7.log" ||
+        fail 'greeter did not refuse the v7 fixture (greeter-refused-v7.log)'
+}
+
+test_greeter_enable() {
+    "$tool" greeter enable >"$logs/greeter-enable.log" 2>&1 &&
+        [[ $(stat -c '%u:%g %a' "$conf/greeter-enabled") == '0:0 644' ]] &&
+        "$tool" greeter status >>"$logs/greeter-enable.log" 2>&1 &&
+        grep -Fxq 'greeter enabled: yes' "$logs/greeter-enable.log" ||
+        fail 'greeter was not enabled (greeter-enable.log)'
+}
+
+test_greeter_stale() {
+    local fixture rc=0
+    local -a fixture_env
+    [[ -n $greeter ]] || fail 'requires a published greeter build' || return 1
+    fixture=$(mktemp -d "$out/stale-greeter.XXXXXX") || return 1
+    if ! { chmod 755 "$fixture" && mkdir "$fixture/greeter" &&
+        cp -a "$greeter" "$fixture/greeter/stale" &&
+        sed -i 's/^kwin-.*/kwin-0-0/' "$fixture/greeter/stale/PACKAGES" &&
+        ln -s greeter/stale "$fixture/greeter-current"; }; then
+        rm -rf -- "${fixture:?}"
+        fail 'could not prepare a stale decision fixture'
+        return 1
+    fi
+    fixture_env=(PH_TEST=1 PH_STOCK_PREFIX=/ PH_SYSTEM_LIB="$fixture" PH_SYSTEM_CONFIG="$conf"
+        PH_ROOT_UID=0 PH_PACMAN_LOCAL=/var/lib/pacman/local PH_PACMAN_LOCK=/var/lib/pacman/db.lck)
+    greeter_decision "$logs/greeter-stale.log" 'stock: package changed: kwin-0-0 is not installed' "${fixture_env[@]}" || rc=$?
+    rm -rf -- "${fixture:?}" || fail 'could not remove the stale greeter fixture' || return 1
+    return "$rc"
+}
+
+test_greeter_disable() {
+    local backup=$greeter_outputs.before-plasma-handoff
+    local absent=$greeter_outputs.none-before-plasma-handoff
+    local original=$out/greeter-outputs-original.json
+    [[ ! -e $backup && ! -L $backup && ! -e $absent && ! -L $absent ]] ||
+        fail 'greeter outputs fixture conflicts with a previous copy' || return 1
+    install -d -m0700 -o plasmalogin -g "$(id -gn plasmalogin)" "${greeter_outputs%/*}" || return 1
+    if [[ -f $greeter_outputs ]]; then
+        cp -a -- "$greeter_outputs" "$backup" || return 1
+    else
+        printf '%s\n' '[{"name":"outputs","data":[]}]' >"$backup" || return 1
+    fi
+    cp "$backup" "$original" && printf '%s\n' '[]' >"$greeter_outputs" || return 1
+    "$tool" greeter disable >"$logs/greeter-disable.log" 2>&1 &&
+        [[ ! -e $conf/greeter-enabled && ! -L $conf/greeter-enabled && ! -e $backup ]] &&
+        cmp -s "$original" "$greeter_outputs" ||
+        fail 'greeter disable did not restore the outputs (greeter-disable.log)' || return 1
+    greeter_decision "$logs/greeter-stock-after-disable.log" 'stock: greeter is disabled'
+}
+
 test_remove() {
-    local current previous build
+    local current previous build greeter_enabled=no
     current=$(readlink -e "$state/current") || current=
     previous=$(readlink -e "$state/previous") || previous=
     # Exercise pruning even on a first run with only a current build.
     if [[ -d $builds ]]; then
         mkdir "$builds/vm-unused" || fail 'could not create an unreferenced removal fixture' || return 1
     fi
+    if [[ -n $greeter ]]; then
+        "$tool" greeter enable >"$logs/greeter-enable-before-remove.log" 2>&1 ||
+            fail 'could not enable greeter for the removal check' || return 1
+        greeter_enabled=yes
+    fi
     "${pacman_offline[@]}" -R --noconfirm plasma-handoff >"$logs/remove.log" 2>&1 || fail 'pacman removal failed (remove.log)' || return 1
+    if [[ $greeter_enabled == yes ]]; then
+        grep -Fq 'Greeter handoff disabled.' "$logs/remove.log" ||
+            fail 'pre_remove did not disable the greeter (remove.log)' || return 1
+    fi
     find "$state" "$conf" -maxdepth 2 -printf '%M %u:%g %p -> %l\n' >"$logs/remains.log" 2>&1 || :
     cat "$logs/remains.log"
-    for build in "$app" "$cache" "$conf/enabled"; do
+    for build in "$app" "$cache" "$conf/enabled" "$conf/greeter-enabled" "${greeter_files[@]}"; do
         [[ ! -e $build && ! -L $build ]] || fail "removal left $build" || return 1
     done
     for build in "$builds"/*; do
@@ -322,6 +422,13 @@ check guard-tamper test_guard_tamper || :
 check publish-reject test_publish_reject || :
 check hook test_hook || :
 check rollback test_rollback || :
+check greeter-build test_greeter_build || :
+check greeter-start-stock-before-enable greeter_decision "$logs/greeter-stock-before-enable.log" 'stock: greeter is disabled' || :
+check greeter-enable-refused-v7 test_greeter_refused_v7 || :
+check greeter-enable test_greeter_enable || :
+check greeter-start-patched greeter_decision "$logs/greeter-patched.log" "patched: $greeter/kwin_wayland" || :
+check greeter-start-stale test_greeter_stale || :
+check greeter-disable test_greeter_disable || :
 [[ ! -d $state/logs ]] || cp -a "$state/logs" "$out/published-logs" || :
 [[ ! -d $state/greeter-logs ]] || cp -a "$state/greeter-logs" "$out/greeter-logs" || :
 check remove test_remove || :

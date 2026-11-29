@@ -19,6 +19,9 @@ pre_remove() {
     if [ -d /run/systemd/system ]; then
         systemctl stop plasma-handoff-build.timer plasma-handoff-build.service || :
     fi
+    if [ -e /etc/plasma-handoff/greeter-enabled ] || [ -L /etc/plasma-handoff/greeter-enabled ]; then
+        /usr/bin/plasma-handoff greeter disable || :
+    fi
     rm -f -- /etc/plasma-handoff/enabled
 }
 

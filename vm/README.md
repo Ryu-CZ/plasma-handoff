@@ -51,6 +51,10 @@ payload offline and stops after reporting any missing package dependencies.
 On a first build it records rollback as skipped because there is no previous
 build. The package phase exits nonzero on a failed check.
 
+The package phase also checks greeter selection, refusal while a v7 file is
+present, stale-package fallback, and display-settings restoration. Check a
+real logout-to-greeter handoff by eye at migration with a display attached.
+
 ## Read the result
 
 The `build` and `tests` phases can exit 0 even when a check fails. Read these lines:
