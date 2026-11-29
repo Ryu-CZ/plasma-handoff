@@ -10,7 +10,7 @@ cache=$(realpath -- "${1:?Usage: bash vm/run.sh CACHE build|tests VARIANT...}")
 shift
 (($#)) || { echo "no phase given" >&2; exit 2; }
 for arg in "$@"; do [[ $arg =~ ^[a-z]+$ ]] || { echo "bad argument $arg" >&2; exit 2; }; done
-# QEMU and its libraries as the lock project unpacked them; read only.
+# Unpacked QEMU and its libraries are used read only.
 qemu=${QEMU_PREFIX:-$HOME/.cache/plasma-handoff-6.8.3/vm/qemu/usr}
 for f in system.img vmlinuz payload.img; do
     [[ -e $cache/$f ]] || { echo "$cache/$f is missing; see vm/README.md" >&2; exit 1; }

@@ -19,11 +19,12 @@ set -euo pipefail
 unset LD_LIBRARY_PATH
 
 self_dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
-if [[ -d $self_dir/config ]]; then
-    config_dir=$self_dir/config            # installed layout
-else
-    config_dir=$self_dir/../config         # repository layout
+default_data=$self_dir
+if [[ ! -d $default_data/config ]]; then
+    default_data=$self_dir/..
 fi
+data_dir=$(CDPATH= cd -- "${PLASMA_HANDOFF_DATA:-$default_data}" && pwd -P)
+config_dir=$data_dir/config
 guard=$self_dir/guard
 
 # Paths can be redirected for the self-tests only.
@@ -34,7 +35,7 @@ if [[ ${PH_TEST:-0} == 1 ]]; then
     power=${PH_POWER:?} pacman_cmd=${PH_PACMAN:?} notify_cmd=${PH_NOTIFY:?}
     systemctl_cmd=${PH_SYSTEMCTL:?} stock_prefix=${PH_STOCK_PREFIX:-}
     idle_secs=${PH_IDLE_SECS:-0} idle_max=${PH_IDLE_MAX:-5}
-    config_dir=${PH_CONFIG_DIR:-$config_dir} ccache_cmd=${PH_CCACHE:?}
+    ccache_cmd=${PH_CCACHE:?}
 else
     opt=$HOME/.local/opt/plasma-handoff
     state=${XDG_STATE_HOME:-$HOME/.local/state}/plasma-handoff
@@ -48,6 +49,7 @@ else
     idle_secs=60 idle_max=3600
 fi
 
+declare -A COMPONENT_SEED=()
 # shellcheck source=../config/stack.conf
 source "$config_dir/stack.conf"
 # shellcheck source=../config/tests.conf
@@ -293,17 +295,74 @@ gate_names() {
     } | sort -u
 }
 
+# Validate a series and print its entries in apply order.
+patch_series() (
+    local comp=$1 dir=$data_dir/patches/$1 file patch
+    local -A listed=()
+    if [[ ! -f $dir/series || ! -r $dir/series ]]; then
+        echo "cannot read patch series patches/$comp/series" >&2
+        return 1
+    fi
+    while IFS= read -r file || [[ -n $file ]]; do
+        file=${file#"${file%%[![:space:]]*}"}
+        file=${file%"${file##*[![:space:]]}"}
+        [[ -z $file || $file == \#* ]] && continue
+        if [[ $file == */* || $file == . || $file == .. || $file == series ]]; then
+            echo "invalid file name '$file' in patches/$comp/series" >&2
+            return 1
+        fi
+        if [[ ! -f $dir/$file || ! -r $dir/$file ]]; then
+            echo "patch $comp/$file listed in patches/$comp/series is missing or unreadable" >&2
+            return 1
+        fi
+        listed["$file"]=1
+        printf '%s\n' "$file"
+    done <"$dir/series"
+    shopt -s dotglob
+    for patch in "$dir"/*.patch; do
+        [[ -f $patch ]] || continue
+        if [[ -z ${listed[${patch##*/}]:-} ]]; then
+            echo "patch $comp/${patch##*/} is not listed in patches/$comp/series" >&2
+            return 1
+        fi
+    done
+)
+
+patch_manifest() (
+    cd -- "$data_dir/patches" || return 1
+    local comp files file
+    local -a paths=()
+    for comp in "${COMPONENTS[@]}"; do
+        files=$(patch_series "$comp") || return 1
+        paths+=("$comp/series")
+        [[ -n $files ]] || continue
+        while IFS= read -r file; do
+            paths+=("$comp/$file")
+        done <<<"$files"
+    done
+    if ((${#paths[@]})); then
+        sha256sum -- "${paths[@]}"
+    fi
+)
+
 config_hash() {
-    cat "$config_dir/stack.conf" "$config_dir/tests.conf" "$config_dir/session.env" | hash
+    local patch_hash
+    patch_hash=$(patch_manifest | hash) || return 1
+    {
+        cd -- "$data_dir" || return 1
+        sha256sum -- config/stack.conf config/tests.conf config/session.env tests/lock-integration.sh || return 1
+        printf '%s\n' "$patch_hash"
+    } | hash
 }
 
-# Fingerprint of everything a build depends on: config, pins, patches as
-# pinned, and installed versions of the gated packages. A build's KEY uses its
-# own STAMP ($1), so it still matches once that build is the current one.
+# Fingerprint of the configuration, patch series, test runner and installed
+# versions of the gated packages. A build's KEY uses its own STAMP ($1),
+# so it still matches once that build is the current one.
 desired_key() {
-    local name
+    local name config_key
+    config_key=$(config_hash) || return 1
     {
-        cat "$config_dir/stack.conf" "$config_dir/tests.conf" "$config_dir/session.env"
+        printf '%s\n' "$config_key"
         for name in $(gate_names "${1:-}"); do
             echo "$name $(pkg_version "$name" || echo missing)"
         done
@@ -369,20 +428,26 @@ fail() {
     return 1
 }
 
-# Our own mirror per component, seeded from the existing clone; the upstream
-# tag is fetched only when missing.
+# Our own mirror per component, cloned from an optional seed or upstream.
+# The upstream tag is fetched only when missing.
 step_sources() {
-    local run=$1 comp pkg ver mirror src entry repo_key path i=0 p tag patch_var
+    local run=$1 comp pkg ver mirror src entry files file i p tag upstream origin patch_hash
     mkdir -p "$work/git" "$run/src" "$run/patches"
+    patch_hash=$(patch_manifest | hash) || fail "cannot read patch data; see $run/logs/step-sources.log"
+    printf 'data %s\ndata sha256 %s\n' "$data_dir" "$patch_hash" >>"$run/INPUTS"
     for comp in "${COMPONENTS[@]}"; do
         pkg=${COMPONENT_PACKAGE[$comp]}
         ver=$(upstream_version "$pkg") || fail "package $pkg not installed"
         tag=v$ver
         mirror=$work/git/$comp.git
         if [[ ! -d $mirror ]]; then
-            git clone -q --mirror "${COMPONENT_SEED[$comp]}" "$mirror.tmp" &&
-                git -C "$mirror.tmp" remote set-url origin "${COMPONENT_UPSTREAM[$comp]}" &&
-                mv -T "$mirror.tmp" "$mirror" || fail "cannot seed $comp mirror from ${COMPONENT_SEED[$comp]}"
+            upstream=${COMPONENT_UPSTREAM[$comp]}
+            origin=${COMPONENT_SEED[$comp]:-}
+            [[ -d $origin ]] || origin=$upstream
+            rm -rf -- "${mirror:?}.tmp"
+            git clone -q --mirror "$origin" "$mirror.tmp" &&
+                git -C "$mirror.tmp" remote set-url origin "$upstream" &&
+                mv -T "$mirror.tmp" "$mirror" || fail "cannot clone $comp mirror from $origin"
         fi
         if ! git -C "$mirror" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
             git -C "$mirror" fetch -q --tags origin >>"$run/logs/fetch-$comp.log" 2>&1 ||
@@ -391,36 +456,35 @@ step_sources() {
                 fail "upstream has no tag $tag for $comp yet" retry
         fi
         src=$run/src/$comp
-        rm -rf "$src"
+        rm -rf -- "${src:?}"
         git clone -q --shared --no-checkout "$mirror" "$src"
         git -C "$src" -c advice.detachedHead=false checkout -q "$tag"
         echo "component $comp package $pkg-$(pkg_version "$pkg") tag $tag commit $(git -C "$src" rev-parse HEAD)" >>"$run/INPUTS"
-        patch_var="PATCHES_${comp//-/_}[@]"
+        files=$(patch_series "$comp") || fail "cannot read $comp patch data; see $run/logs/step-sources.log"
+        [[ -n $files ]] || continue
         i=0
-        for entry in "${!patch_var}"; do
+        while IFS= read -r file; do
             i=$((i + 1))
-            repo_key=${entry%%:*} path=${entry#*:}
-            p=$run/patches/$comp-$(printf %02d $i).patch
-            git -C "${STACK_REPO[$repo_key]}" show "${STACK_PIN[$repo_key]}:$path" >"$p" 2>>"$run/logs/patch-$comp.log" ||
-                fail "patch $entry not found at ${STACK_PIN[$repo_key]}"
+            entry=$comp/$file
+            p=$run/patches/$comp-$(printf '%02d' "$i").patch
+            cp -- "$data_dir/patches/$entry" "$p" >>"$run/logs/patch-$comp.log" 2>&1 ||
+                fail "cannot copy patch $entry"
             if ! git -C "$src" apply --check "$p" >>"$run/logs/patch-$comp.log" 2>&1; then
                 local first
                 first=$(grep -m1 -oE 'patch failed: [^:]+' "$run/logs/patch-$comp.log" | cut -d' ' -f3 || true)
-                fail "rebase needed: $comp $tag, patch $path does not apply${first:+ (first failing file: $first)}" rebase
+                fail "rebase needed: $comp $tag, patch $entry does not apply${first:+ (first failing file: $first)}" rebase
             fi
             git -C "$src" apply "$p"
             echo "patch $comp $i $entry sha256 $(sha256sum <"$p" | cut -c1-64)" >>"$run/INPUTS"
-        done
-    done
-    for repo_key in "${!STACK_PIN[@]}"; do
-        echo "pin $repo_key ${STACK_REPO[$repo_key]} ${STACK_PIN[$repo_key]}" >>"$run/INPUTS"
+        done <<<"$files"
     done
 }
 
 step_deps() {
     local run=$1 d
     if [[ ! -d $work/deps ]]; then
-        rm -rf "$work/deps.tmp"
+        [[ -n $DEPS_SEED ]] || fail "set DEPS_SEED to a directory containing the build dependencies"
+        rm -rf -- "${work:?}/deps.tmp"
         mkdir -p "$work/deps.tmp"
         cp -a "$DEPS_SEED/prefix" "$DEPS_SEED/vulkan-headers" "$work/deps.tmp/" ||
             fail "cannot copy build dependencies from $DEPS_SEED"
@@ -540,7 +604,7 @@ run_variant() {
     case $mode in
     private | protocol)
         env -u WAYLAND_DISPLAY -u DISPLAY -u KWIN_LOGIN_VM_WALLPAPER "${envs[@]}" \
-            timeout "$TEST_TIMEOUT" bash "$run/test-integration.sh" "$kwin_bin" "$plasmashell" >"$log" 2>&1 || rc=$?
+            timeout "$TEST_TIMEOUT" bash "$run/lock-integration.sh" "$kwin_bin" "$plasmashell" >"$log" 2>&1 || rc=$?
         ;;
     imagefrontend)
         # The theme-change case needs a session bus (a service has none; its
@@ -601,15 +665,15 @@ failed_scenarios() {
 }
 
 step_tests() {
-    local run=$1 lock_key=lock result name wallpaper failed=0
-    git -C "${STACK_REPO[$lock_key]}" show "${STACK_PIN[$lock_key]}:prototype/test-integration.sh" >"$run/test-integration.sh" ||
-        fail "test runner not found at ${STACK_PIN[$lock_key]}"
-    echo "runner lock:prototype/test-integration.sh sha256 $(sha256sum <"$run/test-integration.sh" | cut -c1-64)" >>"$run/INPUTS"
+    local run=$1 result name wallpaper failed=0
+    cp -- "$data_dir/tests/lock-integration.sh" "$run/lock-integration.sh" ||
+        fail "cannot copy test runner $data_dir/tests/lock-integration.sh"
+    echo "runner tests/lock-integration.sh sha256 $(hash <"$run/lock-integration.sh")" >>"$run/INPUTS"
     if [[ -n ${PRIVATE_SCENARIOS[*]} ]]; then
         # The runner hard-codes its scenario list; a different list means the
         # expectations need a review.
         local listed
-        listed=$(sed -n 's/^ *for scenario in \(.*\); do$/\1/p' "$run/test-integration.sh")
+        listed=$(sed -n 's/^ *for scenario in \(.*\); do$/\1/p' "$run/lock-integration.sh")
         [[ $listed == "${PRIVATE_SCENARIOS[*]}" ]] ||
             fail "test runner scenarios changed ('$listed'); review config/tests.conf"
     fi

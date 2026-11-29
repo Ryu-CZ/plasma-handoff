@@ -8,10 +8,10 @@ current_test=
 
 # Scratch space: never /tmp (wiped on reboot is fine for tests, but keep all
 # project state in one place).
-test_root=${PH_TEST_TMP:-${XDG_CACHE_HOME:-$HOME/.cache}/plasma-handoff-maint/test-tmp}
+test_root=${PLASMA_HANDOFF_TEST_TMP:-${PH_TEST_TMP:-${XDG_CACHE_HOME:-$HOME/.cache}/plasma-handoff-maint/test-tmp}}
 mkdir -p "$test_root"
 T=$(mktemp -d "$test_root/run.XXXXXX")
-trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
+trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf -- "${T:?}"' EXIT
 
 t() {
     current_test=$1

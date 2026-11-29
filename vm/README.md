@@ -12,7 +12,7 @@ cache directory.
 ```bash
 C=$HOME/.cache/plasma-handoff-maint/vm
 bash vm/make-image.sh "$C"      # guest system disk and kernel
-bash vm/make-payload.sh "$C"    # tool, patch repos, source mirrors
+bash vm/make-payload.sh "$C"    # tool, data, source mirrors
 bash vm/run.sh "$C" build sw    # full maint run
 bash vm/run.sh "$C" tests udmabuf udmabuf   # two test rounds, no rebuild
 ```
@@ -21,8 +21,8 @@ bash vm/run.sh "$C" tests udmabuf udmabuf   # two test rounds, no rebuild
   (`VM_CPUS`, `VM_MEM`).
 - Rebuild the image after editing `packages.list`: move `system.img` away,
   then run `make-image.sh`.
-- Rebuild the payload after editing the tool, its config (pins), `guest.sh` or
-  `variants.sh`. `tests` reuses the last build, so a changed patch needs
+- Rebuild the payload after editing the tool, config, patches, integration
+  runner, `guest.sh` or `variants.sh`. `tests` reuses the last build, so a changed patch needs
   `build`.
 - Undo: `rm -rf -- "$HOME/.cache/plasma-handoff-maint/vm"`. If `root.*` is left
   over from an aborted image build, remove it inside
@@ -71,4 +71,4 @@ results under `/results`. `debugfs` prints ownership warnings; ignore them.
 - Software rendering only. Nothing here says anything about NVIDIA or real
   displays.
 - The tool still uses paths under the build user's home.
-- QEMU comes from the lock project's cache (`QEMU_PREFIX`).
+- Set `QEMU_PREFIX` to use a different unpacked QEMU.

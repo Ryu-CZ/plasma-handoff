@@ -5,7 +5,6 @@
 set -uo pipefail
 label=${1:?label} results=${2:?results directory}/$1
 lib=$(dirname -- "$(realpath -- "$0")")
-source "$lib/config/stack.conf"
 source "$lib/config/tests.conf"
 opt=$HOME/.local/opt/plasma-handoff
 work=$HOME/.cache/plasma-handoff-maint
@@ -17,9 +16,9 @@ run=$(ls -1dt "$work"/runs/*/ | head -n 1)
 run=${run%/}
 final_prefix=$opt/builds/${run##*/}
 mkdir -p "$results"
-git -C "${STACK_REPO[lock]}" show "${STACK_PIN[lock]}:prototype/test-integration.sh" >"$run/test-integration.sh" || exit 1
+cp -- "$lib/tests/lock-integration.sh" "$run/lock-integration.sh" || exit 1
 echo "run tree ${run##*/}" >"$results/summary"
-wallpaper=$HOME/.local/opt/plasma-login-handoff-test-6.8.3/wallpaper.jpg
+wallpaper=${WALLPAPER_SEED:-$lib/wallpaper.jpg}
 for name in private-colour private-image protocol imagefrontend private-colour-startup-wallpaper \
     private-image-startup-wallpaper; do
     started=$SECONDS

@@ -3,28 +3,30 @@
 # rollback, garbage collection, notifications, linkage marks, greeter check
 # and health. Build and test steps are faked (tests/maint-hooks.sh); the real
 # pipeline is exercised separately (see INSTALL.md, "End-to-end run").
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 tool=$repo/bin/plasma-handoff
 fake_lib=$(readlink -f /usr/lib/libz.so.1)
 
 setup() {
     W=$T/$1
-    mkdir -p "$W"/{opt,state,config,local,units,runtime,work,power/AC,root/usr/bin,bin,fake,cfg}
+    mkdir -p "$W"/{opt,state,config,local,units,runtime,work,power/AC,root/usr/bin,bin,fake,data/config}
     export PH_TEST=1 PH_NO_NICE=1 PH_OPT=$W/opt PH_STATE=$W/state PH_CONFIG=$W/config
     export PH_PACMAN_LOCAL=$W/local PH_PACMAN_LOCK=$W/db.lck PH_UNIT_DIR=$W/units
     export PH_RUNTIME=$W/runtime PH_WORK=$W/work PH_HOLDER=$W/holder PH_POWER=$W/power
     export PH_PACMAN=$W/bin/pacman PH_NOTIFY=$W/bin/notify-send PH_SYSTEMCTL=$W/bin/systemctl
     export PH_STOCK_PREFIX=$W/root PH_HOOKS=$repo/tests/maint-hooks.sh FAKE_DIR=$W/fake
     export PH_CCACHE=$W/no-ccache
-    export PH_CONFIG_DIR=$W/cfg FAKE_LIB=$fake_lib FAKE_PLASMASHELL=/usr/bin/true
+    export PLASMA_HANDOFF_DATA=$W/data FAKE_LIB=$fake_lib FAKE_PLASMASHELL=/usr/bin/true
     echo Mains >"$W/power/AC/type"
     echo 1 >"$W/power/AC/online"
-    cp "$repo"/config/* "$W/cfg/"
+    cp "$repo"/config/* "$PLASMA_HANDOFF_DATA/config/"
+    ln -s "$repo/tests" "$PLASMA_HANDOFF_DATA/tests"
+    cp -a "$repo/patches" "$PLASMA_HANDOFF_DATA/"
     {
         echo "FIXED_GATE+=(qt6-base)"
-        echo "WALLPAPER_SEED=$W/seed.jpg"
-    } >>"$W/cfg/stack.conf"
+        printf 'WALLPAPER_SEED=%q\n' "$W/seed.jpg"
+    } >>"$PLASMA_HANDOFF_DATA/config/stack.conf"
     echo jpg >"$W/seed.jpg"
     for p in "kwin 6.8.3-3.1" "plasma-workspace 6.8.3-1.1" "kscreenlocker 6.8.3-1.1" \
         "qt6-wayland 6.12.1-1.1" "libplasma 6.8.3-1.1" "qt6-base 6.12.1-1.1" "glibc 2.42-1" "zlib 1.3.1-2"; do
@@ -191,6 +193,15 @@ out=$(ph maint)
 expect_not_contains "$out" "inputs unchanged since a failed run"
 rm "$W/fake/fetch-fails"
 
+t missing-series-patch
+setup missingpatch
+echo absent.patch >>"$PLASMA_HANDOFF_DATA/patches/kscreenlocker/series"
+if out=$(ph maint); then
+    bad "maint accepted a missing patch"
+else
+    expect_contains "$out" "patch kscreenlocker/absent.patch listed in patches/kscreenlocker/series is missing"
+fi
+
 t unexpected-step-error
 setup unexpected
 touch "$W/fake/build-crashes"
@@ -269,7 +280,7 @@ expect_eq "$(guard_says kwin)" "patched: $b"
 # older build gets them through LD_LIBRARY_PATH.
 t linkage-replaced-library-from-system
 setup replaced
-echo 'REPLACED_SONAMES+=(libz.so.1)' >>"$W/cfg/stack.conf"
+echo 'REPLACED_SONAMES+=(libz.so.1)' >>"$PLASMA_HANDOFF_DATA/config/stack.conf"
 printf 'const char *zlibVersion(void);\nint main(void) { return !zlibVersion(); }\n' |
     cc -x c - -x none "$fake_lib" -o "$W/bin/with-libz"
 export FAKE_PLASMASHELL=$W/bin/with-libz
@@ -295,7 +306,7 @@ t config-change-rebuilds
 setup config
 ph maint >/dev/null
 one=$(cur)
-sed -i 's/^TEST_TIMEOUT=.*/TEST_TIMEOUT=901/' "$W/cfg/tests.conf"
+sed -i 's/^TEST_TIMEOUT=.*/TEST_TIMEOUT=901/' "$PLASMA_HANDOFF_DATA/config/tests.conf"
 sleep 1
 out=$(ph maint)
 expect_contains "$out" "maint: installed"
@@ -305,7 +316,7 @@ t key-matches-own-stamp
 setup ownkey
 # A package gated only because the build links it must not make the new build
 # look out of date on the next run.
-sed -i '/^FIXED_GATE+=(qt6-base)$/d; s/^\(FIXED_GATE=(.*\)qt6-base/\1/' "$W/cfg/stack.conf"
+sed -i '/^FIXED_GATE+=(qt6-base)$/d; s/^\(FIXED_GATE=(.*\)qt6-base/\1/' "$PLASMA_HANDOFF_DATA/config/stack.conf"
 qt_prog=/usr/lib/qt6/bin/qtpaths
 export FAKE_PLASMASHELL=$qt_prog
 ph maint >/dev/null
@@ -357,7 +368,7 @@ setup holdconfig
 ph maint >/dev/null
 one=$(cur)
 sleep 1
-sed -i 's/^TEST_TIMEOUT=.*/TEST_TIMEOUT=901/' "$W/cfg/tests.conf"
+sed -i 's/^TEST_TIMEOUT=.*/TEST_TIMEOUT=901/' "$PLASMA_HANDOFF_DATA/config/tests.conf"
 ph maint >/dev/null
 two=$(cur)
 ph rollback >/dev/null
@@ -369,7 +380,7 @@ expect_contains "$out" "maint: installed"
 [[ $(cur) != "$one" && $(cur) != "$two" ]] && ok || bad "force did not build"
 expect_not_contains "$(ph status)" "held:"
 ph rollback >/dev/null
-sed -i 's/^TEST_TIMEOUT=.*/TEST_TIMEOUT=902/' "$W/cfg/tests.conf"
+sed -i 's/^TEST_TIMEOUT=.*/TEST_TIMEOUT=902/' "$PLASMA_HANDOFF_DATA/config/tests.conf"
 expect_contains "$(ph maint --dry-run)" "would build"
 
 t rollback-same-inputs

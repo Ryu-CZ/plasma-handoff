@@ -19,20 +19,18 @@ user=plasma-handoff
 mkdir -p "$data"
 mountpoint -q "$data" || mount /dev/vdc "$data"
 printf 'u %s 600 "Plasma handoff build" %s\n' "$user" "$home" | systemd-sysusers -
-install -d -m755 "$lib/config"
-cp "$payload"/tool/{guard,plasma-handoff,VERSION} "$lib/"
+install -d -m755 "$lib/config" "$lib/tests"
+cp "$payload"/tool/{guard,plasma-handoff,VERSION,wallpaper.jpg} "$lib/"
 cp "$payload"/tool/config/* "$lib/config/"
+rm -rf -- "${lib:?}/patches"
+cp -a "$payload/tool/patches" "$lib/"
+install -m644 "$payload/tool/tests/lock-integration.sh" "$lib/tests/"
 install -m755 "$payload/variants.sh" "$lib/"
 if [[ ! -e $data/.ready ]]; then
     mkdir -p "$home" "$data/results"
     cp -a "$payload/home/." "$home/"
     chown -R "$user:$user" "$home" "$data/results"
     touch "$data/.ready"
-else
-    # Refresh the pinned patch repositories; keep sources, builds and state.
-    rm -rf -- "${home:?}/sandbox"
-    cp -a "$payload/home/sandbox" "$home/"
-    chown -R "$user:$user" "$home/sandbox"
 fi
 
 # The sandbox the planned package gives its build service (PACKAGING.md §3).
@@ -44,6 +42,7 @@ unit() {
 Type=oneshot
 User=$user
 Environment=HOME=$home LANG=C.UTF-8 XDG_RUNTIME_DIR=/run/plasma-handoff LIBGL_ALWAYS_SOFTWARE=1
+Environment=WALLPAPER_SEED=$lib/wallpaper.jpg
 RuntimeDirectory=plasma-handoff
 RuntimeDirectoryMode=0700
 ProtectSystem=strict

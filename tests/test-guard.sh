@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-tests for bin/guard against fake pacman databases, fake builds and
 # fake stock programs. Nothing outside the scratch directory is touched.
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 guard=$repo/bin/guard
 
