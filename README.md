@@ -123,10 +123,19 @@ Create `/etc/plasma-handoff/disabled` to force stock Plasma for everyone, or
 If the desktop will not start, press **Ctrl+Alt+F3**, log in, and run
 `sudo plasma-handoff disable` before starting a new graphical session.
 
+### Manjaro with SDDM
+
+The session patches apply to Plasma 6.8.2 and 6.8.3. On Manjaro with SDDM,
+use the session build for lock/unlock and the splash-to-desktop handoff.
+Leave `greeter enable` off: the optional logout handoff needs Plasma Login
+Manager, not SDDM. The patches do not address DisplayPort link blanking or
+flicker during normal desktop use.
+
 ## Login screen and local patches
 
-After a successful build, run `sudo plasma-handoff greeter enable` to enable
-the logout handoff. See [the migration guide](docs/MIGRATE.md#part-b-login-screen-and-logout-holder)
+On Plasma Login Manager, after a successful build, run
+`sudo plasma-handoff greeter enable` to enable the logout handoff.
+See [the migration guide](docs/MIGRATE.md#part-b-login-screen-and-logout-holder)
 if you use the v7 holder.
 
 If you built a login theme such as `mytheme` from patched

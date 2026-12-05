@@ -2,7 +2,7 @@ diff --git a/shell/shellcorona.cpp b/shell/shellcorona.cpp
 index cabd575..66eebde 100644
 --- a/shell/shellcorona.cpp
 +++ b/shell/shellcorona.cpp
-@@ -67,7 +67,10 @@
+@@ -67,6 +67,9 @@
  #include "scripting/scriptengine.h"
  #endif
  
@@ -12,7 +12,6 @@ index cabd575..66eebde 100644
 +#include <functional>
  #include <chrono>
  #include <ranges>
- #include <tuple>
 @@ -1520,6 +1523,108 @@ void ShellCorona::addOutput(QScreen *screen)
      Q_EMIT screenAdded(insertPosition);
  }

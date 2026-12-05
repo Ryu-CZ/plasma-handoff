@@ -524,6 +524,11 @@ apply_patch_series() {
     local dir=$1 files=$2 label=$3 file entry p
     [[ -n $files ]] || return 0
     while IFS= read -r file; do
+        # This backport fixes synchronous libinput startup, introduced after 6.8.2.
+        if [[ $tag == v6.8.2 && $label/$file == patches/greeter/kwin/kwin-6.8.3-arch-backport-528936.patch ]]; then
+            printf 'Skipping %s on %s: libinput startup is asynchronous\n' "$file" "$tag" >>"$run/logs/patch-$comp.log"
+            continue
+        fi
         i=$((i + 1))
         entry=$label/$file
         p=$run/patches/$comp-$(printf '%02d' "$i").patch

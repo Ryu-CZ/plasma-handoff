@@ -21,7 +21,7 @@ index ec4283b..c4b6da2 100644
      view->setScreen(screen);
      view->setGeometry(screen->geometry());
  
-@@ -410,15 +420,15 @@ QQuickView *UnlockApp::createViewForScreen(QScreen *screen)
+@@ -410,10 +420,6 @@ QQuickView *UnlockApp::createViewForScreen(QScreen *screen)
          }
      }
  
@@ -32,7 +32,7 @@ index ec4283b..c4b6da2 100644
      auto onFrameSwapped = [this, view] {
          markViewsAsVisible(view->rootObject());
      };
-     connect(view, &QQuickWindow::frameSwapped, view, onFrameSwapped, static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::SingleShotConnection));
+@@ -422,6 +428,10 @@ QQuickView *UnlockApp::createViewForScreen(QScreen *screen)
  
 +    // showFullScreen is implicit on X11 (through geometry and hints) and Wayland (layer-shell).
 +    view->show();
@@ -41,3 +41,6 @@ index ec4283b..c4b6da2 100644
      return view;
  }
  
+ void UnlockApp::markViewsAsVisible(QQuickItem *view)
+ {
+
